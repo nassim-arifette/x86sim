@@ -143,10 +143,12 @@ pub fn scope(var: &dyn Fn(&str) -> String, unit: &str, argv: &[&std::ffi::OsStr]
         let _ = Command::new("systemctl").args(["--user", "set-property", "--runtime", "x86sim.slice"]).args(props).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success());
     };
     let total = var("X86SIM_TOTAL_MEM_MAX");
+    let total_high = var("X86SIM_TOTAL_MEM_HIGH");
+    let total_high_prop = if total_high.is_empty() { "MemoryHigh=infinity".into() } else { format!("MemoryHigh={total_high}") };
     if !total.is_empty() {
-        ctl(&[format!("MemoryMax={total}"), format!("MemorySwapMax={swap}")]);
+        ctl(&[format!("MemoryMax={total}"), total_high_prop, format!("MemorySwapMax={swap}")]);
     } else {
-        ctl(&["MemoryMax=infinity".into(), "MemorySwapMax=infinity".into()]);
+        ctl(&["MemoryMax=infinity".into(), total_high_prop, "MemorySwapMax=infinity".into()]);
     }
     let dev = io_dev(var);
     let iops = io_iops(var);
@@ -165,6 +167,9 @@ pub fn scope(var: &dyn Fn(&str) -> String, unit: &str, argv: &[&std::ffi::OsStr]
         p(kv);
     }
     p(format!("IOReadIOPSMax={dev} {iops}"));
+    if !var("X86SIM_MEM_HIGH").is_empty() {
+        p(format!("MemoryHigh={}", var("X86SIM_MEM_HIGH")));
+    }
     if !var("X86SIM_MEM_MAX").is_empty() {
         p(format!("MemoryMax={}", var("X86SIM_MEM_MAX")));
     }

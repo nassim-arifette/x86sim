@@ -496,26 +496,51 @@ pub fn release(device: &str, owner: Option<i64>) -> Result<()> {
     Ok(())
 }
 
+/// Active swap devices from /proc/swaps: (name, is zram, priority)
+fn parse_swaps(s: &str) -> Vec<(String, bool, i32)> {
+    s.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let name = it.next()?;
+            let prio = it.nth(3).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            Some((name.to_string(), name.starts_with("/dev/zram"), prio))
+        })
+        .collect()
+}
+
 /// Active swap devices from /proc/swaps: (name, is zram)
 pub fn swaps() -> Vec<(String, bool)> {
     let s = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
-    s.lines().skip(1).filter_map(|l| l.split_whitespace().next()).map(|n| (n.to_string(), n.starts_with("/dev/zram"))).collect()
+    parse_swaps(&s).into_iter().map(|(n, z, _)| (n, z)).collect()
 }
 
-/// (devices may swap, why) for X86SIM_DEVICE_SWAP auto|on|off (the boot's scope decides the same way)
-pub fn device_swap(setting: &str) -> (bool, String) {
+fn decide_device_swap(setting: &str, sw: &[(String, bool, i32)]) -> (bool, String) {
     match setting.trim().to_lowercase().as_str() {
         "on" | "yes" | "1" | "true" => return (true, "on".into()),
         "off" | "no" | "0" | "false" => return (false, "off".into()),
         _ => {}
     }
-    let sw = swaps();
-    let disk: Vec<&str> = sw.iter().filter(|s| !s.1).map(|s| s.0.as_str()).collect();
+    let disk: Vec<&(String, bool, i32)> = sw.iter().filter(|s| !s.1).collect();
+    let zram_max = sw.iter().filter(|s| s.1).map(|s| s.2).max();
+    let disk_max = disk.iter().map(|s| s.2).max();
     match (sw.is_empty(), disk.is_empty()) {
         (true, _) => (false, "auto: no swap".into()),
-        (false, false) => (false, format!("auto: disk swap {} active (zram only lets devices swap)", disk.join(", "))),
         (false, true) => (true, "auto: zram only".into()),
+        (false, false) => match (zram_max, disk_max) {
+            (Some(zp), Some(dp)) if zp > dp => (true, format!("auto: zram (prio {zp}) prioritized over disk swap (prio {dp})")),
+            _ => {
+                let names: Vec<&str> = disk.iter().map(|s| s.0.as_str()).collect();
+                (false, format!("auto: disk swap {} active (zram only lets devices swap)", names.join(", ")))
+            }
+        },
     }
+}
+
+/// (devices may swap, why) for X86SIM_DEVICE_SWAP auto|on|off (the boot's scope decides the same way)
+pub fn device_swap(setting: &str) -> (bool, String) {
+    let s = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
+    decide_device_swap(setting, &parse_swaps(&s))
 }
 
 /// `x86sim limits --json`: the host-wide limits and their use
@@ -902,6 +927,22 @@ pub fn headroom(st: &Value) -> (f64, Option<usize>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn device_swap_allows_prioritized_zram_over_disk() {
+        let parsed = super::parse_swaps(
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/sdc\tpartition\t2097148\t0\t-2\n/dev/zram0\tpartition\t4194300\t0\t100\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert!(super::decide_device_swap("auto", &parsed).0);
+        let disk_only = super::parse_swaps("Filename\tType\tSize\tUsed\tPriority\n/dev/sdc\tpartition\t2097148\t0\t-2\n");
+        assert!(!super::decide_device_swap("auto", &disk_only).0);
+        let lower_zram = super::parse_swaps(
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/sdc\tpartition\t2097148\t0\t10\n/dev/zram0\tpartition\t4194300\t0\t5\n",
+        );
+        assert!(!super::decide_device_swap("auto", &lower_zram).0);
+        assert!(super::decide_device_swap("on", &disk_only).0);
+        assert!(!super::decide_device_swap("off", &parsed).0);
+    }
     use super::*;
 
     /// (a pool's sizing and the gates read the one meminfo reader)

@@ -675,6 +675,8 @@ fn runtime_job(c: &Ctx, flags: &mut Flags, job: &str, angels: &Path, udid: &str,
         } else if c.env.is("X86SIM_OS_LOG", "off") {
             envs.push(("OS_ACTIVITY_MODE".into(), "disable".into()));
         }
+    } else if c.env.is("X86SIM_OS_LOG", "off") {
+        envs.push(("OS_ACTIVITY_MODE".into(), "disable".into()));
     }
     // X86SIM_ASSISTANTD=dictation: the old slim assistantd (experiments; it turns features off)
     if job == "com.apple.assistantd" && c.env.is("X86SIM_ASSISTANTD", "dictation") {
@@ -974,8 +976,15 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     // libarm64jit's log per process, inside the container; the device's translator settings (`x86sim translator`)
     sim.put("X86SIM_A64_LOG", "/private/var/tmp/x86sim-a64".into());
     sim.put("X86SIM_A64_DEVICE_CONF", dev.join("translator.conf").display().to_string());
-    // two glibc malloc arenas for libarm64jit's process (one per thread kept tens of MB of freed JIT metadata)
-    sim.put("GLIBC_TUNABLES", ["glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=1048576"].into_iter().chain(env.val("A64_GLIBC_TUNABLES_EXTRA")).collect::<Vec<_>>().join(":"));
+    // two glibc malloc arenas for libarm64jit's process (one per thread kept tens of MB of freed JIT metadata).
+    // Under Mobile Runner, fix mmap_threshold at 256 KiB so glibc never raises its dynamic threshold to 32 MiB
+    // and leaves holed arenas after Dynarmic compilation bursts.
+    let base_tunables = if env.is("X86SIM_MOBILE_RUNNER", "1") {
+        "glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=262144:glibc.malloc.mmap_threshold=262144"
+    } else {
+        "glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=1048576"
+    };
+    sim.put("GLIBC_TUNABLES", [base_tunables].into_iter().chain(env.val("A64_GLIBC_TUNABLES_EXTRA")).collect::<Vec<_>>().join(":"));
     sim.put("SIMFB_RING", ring.clone());
     // libarm64jit's debug stub and profiler requests: the host's run dir, where the tools look
     sim.put("X86SIM_A64_DEBUG_DIR", env.val("X86SIM_A64_DEBUG_DIR").map(String::from).unwrap_or_else(|| crate::rundir::run_dir().display().to_string()));
@@ -1064,6 +1073,11 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
         },
         crate::applesim::Hid::Own(hid) => sim.put("SIMULATOR_HID_SYSTEM_MANAGER", dv(&hid)),
         crate::applesim::Hid::None(_) => {}
+    }
+
+    // Set this before cloning sim so launchd_sim, Bootstrap.Self and Bootstrap.Child agree.
+    if platform == Platform::Ios && env.is("X86SIM_MOBILE_RUNNER", "1") {
+        sim.put("IOS_SIMULATOR_IOKITSIMD", "1".into());
     }
 
     // HOME, CFFIXED_USER_HOME and TMPDIR only as defaults, as CoreSimulator: an app's own (its container) wins

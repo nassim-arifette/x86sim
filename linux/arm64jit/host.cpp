@@ -1705,13 +1705,21 @@ static void start_file_trim() {
         long base = 0, prev = 0;
         const char *se = getenv("X86SIM_A64_FILETRIM_SETTLE");
         const long settle_kb = (se && *se ? atol(se) : 64) << 10;
-        double c0 = cpu(), w0 = now(), fc0 = c0, fw0 = w0, last_trim = 0;
+        const char *me = getenv("X86SIM_A64_MALLOC_TRIM");
+        const double malloc_trim_ms = (me && *me ? atoi(me) : 30) * 1e3;
+        double c0 = cpu(), w0 = now(), fc0 = c0, fw0 = w0, last_trim = 0, last_malloc_trim = w0;
         for (;;) {
             sleep(tick);
             const double c1 = cpu(), w1 = now(), busy = pct(c1 - c0, w1 - w0);
             c0 = c1; w0 = w1;
             if (w1 - fw0 >= secs * 1e3 - 100) {
-                if (pct(c1 - fc0, w1 - fw0) < 3.0) fastdispatch_trim();
+                if (pct(c1 - fc0, w1 - fw0) < 3.0) {
+                    fastdispatch_trim();
+                    if (malloc_trim_ms > 0 && w1 - last_malloc_trim >= malloc_trim_ms) {
+                        malloc_trim(0);
+                        last_malloc_trim = w1;
+                    }
+                }
                 fc0 = c1; fw0 = w1;
             }
             // RAM 11: a foreground app that keeps a few % of CPU (Health ~5%: an animation, a timer) never went quiet,
@@ -2042,7 +2050,7 @@ static const char *const kRuntimeOnly[] = {
     "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE", "AOT",
     "JITCACHE", "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG",
     "UNMAPLOG", "CHECKLOG", "ICLOG", "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME",
-    "FILETRIM", "FILETRIM_LOG", "GHEAP_SCAVENGE", "GHEAP_RELEASE", "ABORT_MSG", "ABORT_STRINGS", "ABORT_TSD",
+    "FILETRIM", "FILETRIM_LOG", "FILETRIM_TICK", "FILETRIM_SETTLE", "MALLOC_TRIM", "GHEAP_SCAVENGE", "GHEAP_RELEASE", "ABORT_MSG", "ABORT_STRINGS", "ABORT_TSD",
     "COUNT", "SYSCALL_LOG",
 };
 u32 a64::device_conf_key_bits() { return g_conf_key_bits; }
