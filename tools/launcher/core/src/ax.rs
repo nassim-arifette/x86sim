@@ -2079,6 +2079,29 @@ impl Outcome {
     }
 }
 
+fn exact_tap_match(e: &El, label: &str) -> bool {
+    if !e.enabled || e.offscreen || e.covered {
+        return false;
+    }
+    let role = e.role.to_ascii_lowercase();
+    e.id.as_deref() == Some(label)
+        || (e.label.as_deref() == Some(label) && !role.contains("secure") && !role.contains("password"))
+}
+
+/// Resolve and touch once on the same live iOS tree. No cached refs, scrolling, OCR or retries.
+pub fn tap_exact(inst: &Instance, label: &str, hold_ms: u64) -> Result<()> {
+    anyhow::ensure!(inst.platform == "ios" && !label.trim().is_empty(), "expected an iOS device and non-empty label");
+    anyhow::ensure!((1..500).contains(&hold_ms), "tap duration must be in 1..499 ms");
+    let snap = snapshot(inst, SnapOpts::default())?;
+    let e = snap.elements.iter().find(|e| exact_tap_match(e, label)).context("no visible x86Sim element with that exact label or id")?;
+    anyhow::ensure!(!e.r.is_empty() && e.r.len() <= 128 && !e.r.contains(char::is_control), "invalid x86Sim reference");
+    let sp = snap.space_of(e);
+    let (x, y) = e.tap_point(sp.size);
+    anyhow::ensure!(simhid_up(inst), "touch input is unavailable");
+    touch_at(inst, sp, x, y, hold_ms);
+    Ok(())
+}
+
 /// Tap an element (ref, id:, text) or a point ("x y"). On an Apple TV (no touchscreen: the Siri Remote moves a focus)
 /// the focus is moved onto the element with the remote's arrows and select is pressed, as XCUIRemote does.
 pub fn tap(inst: &Instance, target: &str, hold_ms: u64, after: After) -> Result<Outcome> {
@@ -3282,6 +3305,26 @@ mod tests {
 
     fn el(r: &str, pid: u32, oid: &str, role: &str, label: &str, y: f64) -> El {
         El { r: r.into(), pid, oid: oid.into(), role: role.into(), label: Some(label.into()), app: "a".into(), layer: "app".into(), frame: [0.0, y, 100.0, 40.0], enabled: true, ..Default::default() }
+    }
+
+    #[test]
+    fn exact_tap_requires_visible_enabled_target() {
+        let mut e = el("e1", 1, "id", "button", "Café", 1.0);
+        e.id = Some("confirm".into());
+        assert!(exact_tap_match(&e, "Café") && exact_tap_match(&e, "confirm"));
+        assert!(!exact_tap_match(&e, "Caf") && !exact_tap_match(&e, "café"));
+        e.role = "secureField".into();
+        assert!(!exact_tap_match(&e, "Café") && exact_tap_match(&e, "confirm"));
+        e.role = "Password".into();
+        assert!(!exact_tap_match(&e, "Café"));
+        e.covered = true;
+        assert!(!exact_tap_match(&e, "confirm"));
+        e.covered = false;
+        e.offscreen = true;
+        assert!(!exact_tap_match(&e, "confirm"));
+        e.offscreen = false;
+        e.enabled = false;
+        assert!(!exact_tap_match(&e, "confirm"));
     }
 
     #[test]

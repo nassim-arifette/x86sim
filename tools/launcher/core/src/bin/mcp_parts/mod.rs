@@ -84,6 +84,18 @@ mod tests {
     }
 }
 
+fn mobile_runner_exact_tap() -> bool {
+    std::env::var("X86SIM_MOBILE_RUNNER").is_ok_and(|v| v == "1")
+}
+
+fn mcp_capabilities() -> Value {
+    let mut caps = json!({"tools": {}});
+    if mobile_runner_exact_tap() {
+        caps["experimental"] = json!({"mobileRunnerExactTap": true});
+    }
+    caps
+}
+
 fn tools() -> Value {
     let phone = json!({"type": "string", "description": "the device: its name (as in the hub, e.g. \"QA\"), folder (device-a64-qa) or path. Default: the only running device, else the configured one"});
     let priority = json!({"type": "string", "enum": x86sim_core::queue::PRIORITIES, "description": "your place among those you work with (the same X86SIM_GROUP; default: this session alone) while you wait: background (nice to have: takes free room only, nothing is stopped for it), normal (default), high. It never moves you ahead of another group"});
@@ -199,6 +211,13 @@ fn tools() -> Value {
         v.extend(mcp_capture::tools(&phone));
         v.extend(mcp_documents::tools(&phone));
         v.extend(mcp_hostcheck::tools());
+        if mobile_runner_exact_tap() {
+            if let Some(tap) = v.iter_mut().find(|tool| tool["name"] == "tap") {
+                tap["inputSchema"]["properties"]["exact_label"] = json!({
+                    "type": "string", "description": "Exact visible label or identifier on iOS. Use after=none without target, role, x or y."
+                });
+            }
+        }
         v.iter_mut().for_each(mcp_targets::extend_role);
     }
     t
@@ -773,6 +792,14 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
         }
         "tap" | "long_press" => {
             let hold = if name == "long_press" { a["ms"].as_u64().unwrap_or(800) } else { a["hold_ms"].as_u64().unwrap_or(80) };
+            if let Some(label) = a.get("exact_label") {
+                anyhow::ensure!(mobile_runner_exact_tap() && name == "tap" && after == ax::After::None
+                    && ["target", "role", "x", "y"].iter().all(|k| a.get(*k).is_none()),
+                    "exact_label requires an exclusive tap with after=none");
+                let label = label.as_str().ok_or_else(|| anyhow::anyhow!("expected a string for exact_label"))?;
+                ax::tap_exact(&inst, label, hold)?;
+                return Ok(Answer::Text("Tapped exact element".into(), None));
+            }
             let target = match (a["target"].as_str(), a["x"].as_f64(), a["y"].as_f64()) {
                 (Some(t), _, _) => t.to_string(),
                 (None, Some(x), Some(y)) => format!("{x} {y}"),
@@ -1046,7 +1073,7 @@ pub fn main() -> std::process::ExitCode {
         let result: Result<Value, (i64, String)> = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": {"tools": {}},
+                "capabilities": mcp_capabilities(),
                 "serverInfo": {"name": "x86sim", "version": x86sim_core::setup::version()},
                 "instructions": INSTRUCTIONS
             })),

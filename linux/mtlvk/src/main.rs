@@ -270,6 +270,10 @@ fn exit_with(what: &str, r: Result<(), String>) -> ! {
 
 fn main() {
     tune_malloc();
+    if std::env::var("X86SIM_KSM").as_deref() != Ok("0") {
+        // SAFETY: prctl(PR_SET_MEMORY_MERGE = 67, 1) is a harmless no-op on kernels before 6.4 or when KSM is off.
+        unsafe { libc::prctl(67, 1, 0, 0, 0); }
+    }
     // x86Sim Speed 7: SIGUSR1 -> per-connection object counts on stderr (next request)
     // SAFETY: the handler only bumps an atomic.
     unsafe { libc::signal(libc::SIGUSR1, on_usr1 as extern "C" fn(libc::c_int) as libc::sighandler_t) };

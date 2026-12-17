@@ -63,6 +63,44 @@ fn running_scope(inst: &Instance, what: &str) -> Result<PathBuf> {
     scope_dir(&s.state_dir).with_context(|| format!("{} runs without its own systemd scope (no systemd user manager, or X86SIM_IO_MAX=0): it cannot be paused", inst.name))
 }
 
+fn pause_reclaim_enabled() -> bool {
+    match std::env::var("X86SIM_PAUSE_RECLAIM").ok().as_deref() {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => std::env::var("X86SIM_MOBILE_RUNNER").is_ok_and(|v| v == "1"),
+    }
+}
+
+fn reclaim_payload(swap_max: Option<&str>) -> &'static str {
+    // When swap is disabled (memory.swap.max == 0), ask for file-cache reclaim only.
+    // When zram swap is enabled, allow cold anonymous pages of the frozen scope to compress into zram.
+    if swap_max.is_some_and(|v| v.trim() != "0") {
+        "512M\n"
+    } else {
+        "512M swappiness=0\n"
+    }
+}
+
+fn reclaim_frozen(dir: &Path) {
+    if !pause_reclaim_enabled() {
+        return;
+    }
+    let reclaim = dir.join("memory.reclaim");
+    if !reclaim.exists() {
+        return;
+    }
+    let swap_max = std::fs::read_to_string(dir.join("memory.swap.max")).ok();
+    let payload = reclaim_payload(swap_max.as_deref());
+    // Best-effort hint: partial reclaim returns EAGAIN and kernels without swappiness= return EINVAL.
+    if let Err(e) = std::fs::write(&reclaim, payload) {
+        if payload.contains("swappiness=") {
+            let _ = std::fs::write(&reclaim, "512M\n");
+        } else {
+            tracing::debug!(path = %reclaim.display(), "pause reclaim skipped: {e}");
+        }
+    }
+}
+
 /// Pauses a running device; false when it was paused already
 pub fn pause(inst: &Instance) -> Result<bool> {
     let dir = running_scope(inst, "pause")?;
@@ -70,6 +108,7 @@ pub fn pause(inst: &Instance) -> Result<bool> {
         return Ok(false);
     }
     set(&dir, true)?;
+    reclaim_frozen(&dir);
     tracing::info!(device = %inst.name, "paused");
     Ok(true)
 }
@@ -97,6 +136,14 @@ pub fn thaw(st: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_reclaim_respects_swap_setting() {
+        assert_eq!(reclaim_payload(None), "512M swappiness=0\n");
+        assert_eq!(reclaim_payload(Some("0\n")), "512M swappiness=0\n");
+        assert_eq!(reclaim_payload(Some("max\n")), "512M\n");
+        assert_eq!(reclaim_payload(Some("1073741824\n")), "512M\n");
+    }
 
     #[test]
     fn reads_frozen_from_events() {

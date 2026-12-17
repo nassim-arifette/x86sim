@@ -518,6 +518,44 @@ impl Boot {
         if !self.cfg.is_set("X86SIM_MEM_MAX") {
             self.cfg.set("X86SIM_MEM_MAX", "12G");
         }
+        if self.platform == "ios" && self.cfg.var("X86SIM_MOBILE_RUNNER") == "1" {
+            if self.cfg.var("X86SIM_KSM") != "0" {
+                let _ = crate::pool::opt_in_ksm();
+            }
+            let cpu_gpu = self.cfg.var("MTLVK_DEVICE_ID") == "cpu";
+            // Memory- and boot-oriented runtime defaults for constrained hosts.
+            // Every knob remains overridable via env and preserves the shared AOT image.
+            let mut set_default = |k: &str, v: &str| {
+                if !self.cfg.is_set(k) {
+                    self.cfg.set(k, v);
+                }
+            };
+            set_default("X86SIM_IO_BOOT_MAX", "400M");
+            set_default("X86SIM_OS_LOG", "off");
+            set_default("X86SIM_A64_INTERP", "4");
+            set_default("X86SIM_A64_FILETRIM", "8");
+            set_default("X86SIM_A64_FILETRIM_SETTLE", "24");
+            set_default("X86SIM_A64_AOT_HUGE", "0");
+            set_default("X86SIM_ASSISTANTD", "dictation");
+            set_default("X86SIM_JETSAM_IDLE", "15");
+            set_default("X86SIM_JETSAM_IDLE_HOT", "90");
+            set_default("X86SIM_JETSAM_DIRTY_IDLE", "45");
+            set_default("X86SIM_JETSAM_UISVC", "20");
+            set_default("X86SIM_JETSAM_APP", "20");
+            set_default("X86SIM_JETSAM_LAST", "30");
+            if cpu_gpu {
+                set_default("SIMFB_HZ", "30");
+                set_default("LP_NUM_THREADS", "2");
+                set_default("MTLVK_ARENA_MAX", "2");
+                set_default("MTLVK_PIPELINE_IDLE", "45");
+                set_default("MTLVK_PIPELINE_CACHE_MB", "32");
+                set_default("MTLVK_FILETRIM", "4");
+            } else {
+                set_default("MTLVK_PIPELINE_IDLE", "60");
+                set_default("MTLVK_PIPELINE_CACHE_MB", "48");
+                set_default("MTLVK_FILETRIM", "4");
+            }
+        }
         std::env::set_current_dir(&root)?;
         std::fs::create_dir_all(&st)?;
         std::fs::create_dir_all(crate::rundir::sockets(&st))?;
@@ -789,7 +827,17 @@ impl Boot {
             }
             _ => info!("app commands: {}", bridge.describe()),
         }
-        let mut jobs = jobs::list(self.platform, &self.hostdir, &self.cfg.or("A64_JOBS", "std"), !fm_mac.is_empty(), !matches!(hid, crate::applesim::Hid::None(_)));
+        let mobile_runner = self.platform == "ios" && self.cfg.var("X86SIM_MOBILE_RUNNER") == "1";
+        let profile = if mobile_runner { "slim".into() } else { self.cfg.or("A64_JOBS", "std") };
+        let mut jobs = jobs::list(self.platform, &self.hostdir, &profile, !fm_mac.is_empty(), !matches!(hid, crate::applesim::Hid::None(_)));
+        if mobile_runner {
+            // The slim list omits the on-demand installation coordinator needed by simctl install.
+            jobs.push("com.apple.installcoordinationd".into());
+            // When assistantd runs in dictation-only mode, Siri UI and speech capture stay unused.
+            if self.cfg.var("X86SIM_ASSISTANTD") == "dictation" {
+                jobs.retain(|j| j != "com.apple.corespeechd" && j != "com.apple.campo");
+            }
+        }
         let f = jobs::features(dev);
         if !f.changed.is_empty() {
             info!("features changed from the defaults: {}", f.changed.join(" "));
