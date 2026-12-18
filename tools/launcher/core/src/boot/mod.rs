@@ -238,6 +238,39 @@ impl Cfg {
         if g.dozen() && !self.is_set("SIMFB_MAX_INFLIGHT") {
             self.set("SIMFB_MAX_INFLIGHT", "2");
         }
+        if g.kind == "cpu" && self.var("X86SIM_MOBILE_RUNNER") == "1" && !self.is_set("SIMFB_HZ") {
+            self.set("SIMFB_HZ", "30");
+        }
+    }
+
+    /// Auto-discover a local Mesa Dozen ICD under `$XDG_DATA_HOME/x86sim/dozen` on WSL2
+    /// hosts (`/dev/dxg` present) unless the user opted out (`X86SIM_DOZEN=0`) or set
+    /// `VK_ADD_DRIVER_FILES` / `MTLVK_DEVICE_ID=cpu` explicitly.
+    fn maybe_enable_dozen(&mut self) {
+        if self.var("X86SIM_DOZEN") == "0" || self.var("MTLVK_DEVICE_ID") == "cpu" || !self.var("VK_ADD_DRIVER_FILES").is_empty() {
+            return;
+        }
+        if !Path::new("/dev/dxg").exists() {
+            return;
+        }
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+        let Some(icd) = data_home.map(|d| d.join("x86sim/dozen/share/vulkan/icd.d/dzn_icd.x86_64.json")).filter(|p| p.is_file()) else {
+            return;
+        };
+        self.set("VK_ADD_DRIVER_FILES", icd.to_string_lossy());
+        if !self.is_set("dzn_enable_8bit_loads_stores") {
+            self.set("dzn_enable_8bit_loads_stores", "true");
+        }
+        if Path::new("/usr/lib/wsl/lib").is_dir() {
+            let cur = self.var("LD_LIBRARY_PATH");
+            if !cur.split(':').any(|p| p == "/usr/lib/wsl/lib") {
+                let next = if cur.is_empty() { "/usr/lib/wsl/lib".into() } else { format!("/usr/lib/wsl/lib:{cur}") };
+                self.set("LD_LIBRARY_PATH", next);
+            }
+        }
     }
 
     fn pairs(&self) -> Vec<(String, String)> {
@@ -522,7 +555,9 @@ impl Boot {
             if self.cfg.var("X86SIM_KSM") != "0" {
                 let _ = crate::pool::opt_in_ksm();
             }
+            self.cfg.maybe_enable_dozen();
             let cpu_gpu = self.cfg.var("MTLVK_DEVICE_ID") == "cpu";
+            let auto_mem_high = host_mem_total_mb().map(|mb| format!("{}M", ((mb * 60) / 100).clamp(2560, 6144)));
             // Memory- and boot-oriented runtime defaults for constrained hosts.
             // Every knob remains overridable via env and preserves the shared AOT image.
             let mut set_default = |k: &str, v: &str| {
@@ -530,6 +565,10 @@ impl Boot {
                     self.cfg.set(k, v);
                 }
             };
+            if let Some(high) = &auto_mem_high {
+                set_default("X86SIM_MEM_HIGH", high);
+            }
+            set_default("X86SIM_MTLVK_MEM_HIGH", "1G");
             set_default("X86SIM_IO_BOOT_MAX", "400M");
             set_default("X86SIM_OS_LOG", "off");
             set_default("X86SIM_A64_INTERP", "4");
@@ -543,17 +582,17 @@ impl Boot {
             set_default("X86SIM_JETSAM_UISVC", "20");
             set_default("X86SIM_JETSAM_APP", "20");
             set_default("X86SIM_JETSAM_LAST", "30");
+            // LP_NUM_THREADS is read only by Mesa Lavapipe (ignored by hardware/Dozen Vulkan drivers).
+            set_default("LP_NUM_THREADS", "2");
+            set_default("MTLVK_ARENA_MAX", "2");
+            set_default("MTLVK_FILETRIM", "4");
             if cpu_gpu {
                 set_default("SIMFB_HZ", "30");
-                set_default("LP_NUM_THREADS", "2");
-                set_default("MTLVK_ARENA_MAX", "2");
                 set_default("MTLVK_PIPELINE_IDLE", "45");
                 set_default("MTLVK_PIPELINE_CACHE_MB", "32");
-                set_default("MTLVK_FILETRIM", "4");
             } else {
                 set_default("MTLVK_PIPELINE_IDLE", "60");
                 set_default("MTLVK_PIPELINE_CACHE_MB", "48");
-                set_default("MTLVK_FILETRIM", "4");
             }
         }
         std::env::set_current_dir(&root)?;
@@ -666,11 +705,22 @@ impl Boot {
         if self.cfg.or("A64_BOOTWATCH", "1") == "1" {
             let (dev, st, p) = (dev.clone(), st.clone(), prefix.clone());
             // at home, the scope's disk cap goes back from X86SIM_IO_BOOT_MAX to X86SIM_IO_MAX (container::scope)
-            let settle = container::settle_props(&|k| self.cfg.var(k)).zip(crate::oom::unit(&st));
+            let unit = crate::oom::unit(&st);
+            let settle = container::settle_props(&|k| self.cfg.var(k));
+            let post_boot_reclaim_mb: u64 = if self.cfg.var("X86SIM_MOBILE_RUNNER") == "1" && self.cfg.var("X86SIM_POST_BOOT_RECLAIM") != "0" {
+                self.cfg.var("X86SIM_POST_BOOT_RECLAIM_MB").parse().unwrap_or(512)
+            } else {
+                0
+            };
             watches.push(std::thread::spawn(move || {
                 crate::bootwatch::guard(&dev, &st, &p, || {
-                    if let Some((props, unit)) = settle {
-                        container::settle_io(&unit, &props);
+                    if let Some(unit) = unit {
+                        if let Some(props) = settle {
+                            container::settle_io(&unit, &props);
+                        }
+                        if post_boot_reclaim_mb > 0 {
+                            crate::pause::reclaim_file_cache(&unit, post_boot_reclaim_mb);
+                        }
                     }
                 })
             }));
@@ -1159,6 +1209,14 @@ impl Boot {
         }
         let (dev, st, prefix, jc, env) = (dev.to_path_buf(), st.to_path_buf(), prefix.to_path_buf(), jc.to_path_buf(), self.cfg.env.clone());
         let au = self.cfg.or("X86SIM_AOT_AUTOUPDATE", "translator");
+        let aot_workers = self.cfg.var("X86SIM_AOT_WORKERS").parse::<usize>().ok().filter(|&w| w >= 1).unwrap_or_else(|| {
+            if self.cfg.var("X86SIM_MOBILE_RUNNER") == "1" && host_mem_total_mb().is_some_and(|mb| mb <= 16384) {
+                1
+            } else {
+                2
+            }
+        });
+        let aot_workers_s = aot_workers.to_string();
         let pool_wait = Duration::from_secs(self.cfg.or("X86SIM_AOT_POOL_WAIT", "1800").parse().unwrap_or(1800));
         // this boot's phone: its launchd_sim as the launch found it (pid and start time; a reused pid is not it)
         let phone = crate::devlife::launchd_pid(&dev).and_then(ProcId::of);
@@ -1215,7 +1273,7 @@ impl Boot {
             let status = std::fs::read_to_string(st.join("aot-status.txt")).unwrap_or_default();
             let stale = status.lines().any(|l| (l.starts_with("image ") && l.ends_with("(missing)")) || l.contains("[translator update") || l.starts_with("warning: the image holds"));
             if ((au == "1" && status.contains("need rebuilding")) || (au == "translator" && stale)) && upkeep_wait(false, until, Instant::now, taken, usage, alive, wait).is_some() {
-                run(&["update", "--workers", "2"], "aot-update.log");
+                run(&["update", "--workers", &aot_workers_s], "aot-update.log");
             }
         }))
     }
@@ -1261,6 +1319,14 @@ impl Boot {
             }
         })
     }
+}
+
+fn host_mem_total_mb() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kb| kb / 1024)
 }
 
 fn is_exec(p: &Path) -> bool {

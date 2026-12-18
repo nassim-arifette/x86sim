@@ -496,6 +496,13 @@ pub fn release(device: &str, owner: Option<i64>) -> Result<()> {
     Ok(())
 }
 
+/// Whether a `/proc/swaps` entry names a zram block device (Linux `/dev/zramN` or WSL2 devtmpfs `/zramN`).
+fn is_zram_swap(name: &str) -> bool {
+    name.strip_prefix("/dev/zram")
+        .or_else(|| name.strip_prefix("/zram"))
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Active swap devices from /proc/swaps: (name, is zram, priority)
 fn parse_swaps(s: &str) -> Vec<(String, bool, i32)> {
     s.lines()
@@ -504,7 +511,7 @@ fn parse_swaps(s: &str) -> Vec<(String, bool, i32)> {
             let mut it = l.split_whitespace();
             let name = it.next()?;
             let prio = it.nth(3).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-            Some((name.to_string(), name.starts_with("/dev/zram"), prio))
+            Some((name.to_string(), is_zram_swap(name), prio))
         })
         .collect()
 }
@@ -942,6 +949,12 @@ mod tests {
         assert!(!super::decide_device_swap("auto", &lower_zram).0);
         assert!(super::decide_device_swap("on", &disk_only).0);
         assert!(!super::decide_device_swap("off", &parsed).0);
+        // WSL2 kernels report devtmpfs zram devices as `/zram0` in `/proc/swaps`.
+        let wsl_zram = super::parse_swaps("Filename\tType\tSize\tUsed\tPriority\n/zram0\tpartition\t3551280\t0\t100\n");
+        assert_eq!(wsl_zram.len(), 1);
+        assert!(wsl_zram[0].1);
+        assert!(super::decide_device_swap("auto", &wsl_zram).0);
+        assert!(!super::is_zram_swap("/zramfile"));
     }
     use super::*;
 
