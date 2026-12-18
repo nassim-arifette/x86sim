@@ -164,7 +164,11 @@ fn spawn(bin: &Path, base: &Path, env: &[(String, String)], append_log: bool, in
     let log = std::fs::OpenOptions::new().create(true).write(true).append(append_log).truncate(!append_log).open(with(base, "log")).ok()?;
     let mut cmd = if in_scope {
         let mut c = Command::new("systemd-run");
-        c.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={}", unit(base)), "--slice=x86sim.slice", "--"]).arg(bin);
+        c.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={}", unit(base)), "--slice=x86sim.slice"]);
+        if let Some((_, high)) = env.iter().find(|(k, v)| k == "X86SIM_MTLVK_MEM_HIGH" && !v.is_empty() && v != "0") {
+            c.args(["-p", &format!("MemoryHigh={high}")]);
+        }
+        c.arg("--").arg(bin);
         c
     } else {
         Command::new(bin)

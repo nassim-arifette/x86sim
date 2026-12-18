@@ -37,21 +37,26 @@ translator default is runtime-only (preserves the shared AOT image):
    `X86SIM_A64_AOT_HUGE=0`, `X86SIM_ASSISTANTD=dictation` (dropping `corespeechd`
    and `campo`), `IOS_SIMULATOR_IOKITSIMD=1`, and tighter Jetsam idle timers
    (`IDLE=15`, `IDLE_HOT=90`, `DIRTY_IDLE=45`, `UISVC=20`, `APP=20`, `LAST=30`).
-4. **GPU helper bounds** (`boot/mod.rs`): on CPU Vulkan (`MTLVK_DEVICE_ID=cpu`),
-   defaults `LP_NUM_THREADS=2`, `SIMFB_HZ=30`, `MTLVK_ARENA_MAX=2`,
-   `MTLVK_PIPELINE_IDLE=45`, `MTLVK_PIPELINE_CACHE_MB=32`, `MTLVK_FILETRIM=4`.
-   On Dozen / hardware GPUs, preserves Dozen's `SIMFB_MAX_INFLIGHT=2` while
-   bounding `MTLVK_PIPELINE_IDLE=60`, `MTLVK_PIPELINE_CACHE_MB=48`,
-   `MTLVK_FILETRIM=4`.
-5. **Cgroup v2 `MemoryHigh`, zram-aware swap, and reclaim on pause**
-   (`boot/container.rs`, `limits.rs`, `pause.rs`):
-   - Supports soft memory limits via `X86SIM_MEM_HIGH` and `X86SIM_TOTAL_MEM_HIGH`.
-   - Allows `X86SIM_DEVICE_SWAP=auto` whenever a `/dev/zram*` device has strictly
-     higher priority than disk swap (e.g. WSL2 with `zram0` prio 100 and
-     `/dev/sdc` prio -2).
-   - Requests best-effort cgroup v2 `memory.reclaim` (`512M` with zram swap or
-     `512M swappiness=0` without swap) right after `sim_pause` freezes a phone
-     (`X86SIM_PAUSE_RECLAIM=0` disables it).
+4. **GPU helper bounds + WSL2 Mesa Dozen auto-discovery** (`boot/mod.rs`, `boot/mtlvk.rs`):
+   - Auto-discovers a local Mesa Dozen ICD at `$XDG_DATA_HOME/x86sim/dozen/share/vulkan/icd.d/dzn_icd.x86_64.json`
+     when `/dev/dxg` exists (`X86SIM_DOZEN=0` disables), exporting `VK_ADD_DRIVER_FILES`,
+     `LD_LIBRARY_PATH=/usr/lib/wsl/lib:...`, and `dzn_enable_8bit_loads_stores=true`.
+   - Always bounds `LP_NUM_THREADS=2` (Lavapipe only), `MTLVK_ARENA_MAX=2`, `MTLVK_FILETRIM=4`,
+     and `X86SIM_MTLVK_MEM_HIGH=1G` (`MemoryHigh` on the `x86sim-mtlvk*.scope`).
+   - Automatically defaults `SIMFB_HZ=30` whenever the active helper runs on CPU Vulkan (`g.kind == "cpu"`),
+     and preserves Dozen's `SIMFB_MAX_INFLIGHT=2` on WSL2 hardware GPU.
+5. **Cgroup v2 `MemoryHigh`, WSL2 zram-aware swap, post-boot trim, and adaptive pause reclaim**
+   (`boot/container.rs`, `boot/mod.rs`, `limits.rs`, `pause.rs`):
+   - Supports soft memory limits via `X86SIM_MEM_HIGH` (auto-sized to ~60% of host RAM, clamped to 2.5-6 GiB
+     when unset under `X86SIM_MOBILE_RUNNER=1`) and `X86SIM_TOTAL_MEM_HIGH`.
+   - Caps background AOT updates to `--workers 1` on <= 16 GiB hosts (`X86SIM_AOT_WORKERS` overrides).
+   - Recognizes both `/dev/zramN` and WSL2 devtmpfs `/zramN` in `/proc/swaps` and allows
+     `X86SIM_DEVICE_SWAP=auto` whenever zram has strictly higher priority than disk swap.
+   - Reclaims cold boot file cache (`512M swappiness=0`, zero swap) right as the phone reaches
+     the home screen (`X86SIM_POST_BOOT_RECLAIM=0` disables).
+   - On `sim_pause`, drops clean file cache (`swappiness=0`) and (when zram swap is active)
+     adaptively compresses cold anonymous pages (`X86SIM_PAUSE_RECLAIM_PCT`, default 55%) into zram;
+     when every active phone scope is paused, also reclaims cold pages from shared `x86sim-mtlvk*.scope` helpers.
 6. **Single-tree exact tap** (`ax.rs`, `bin/mcp_parts/mod.rs`): advertises
    `experimental.mobileRunnerExactTap` and adds `exact_label` on MCP `tap` for
    one-shot visible exact taps without cached refs, scrolling, OCR, or retries.

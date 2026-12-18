@@ -71,13 +71,87 @@ fn pause_reclaim_enabled() -> bool {
     }
 }
 
-fn reclaim_payload(swap_max: Option<&str>) -> &'static str {
-    // When swap is disabled (memory.swap.max == 0), ask for file-cache reclaim only.
-    // When zram swap is enabled, allow cold anonymous pages of the frozen scope to compress into zram.
-    if swap_max.is_some_and(|v| v.trim() != "0") {
-        "512M\n"
+fn parse_stat_bytes(stat: &str, key: &str) -> u64 {
+    stat.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Computes the cgroup v2 `memory.reclaim` requests for a frozen scope.
+/// Step 1 drops clean file pages (`swappiness=0`, zero swap I/O).
+/// Step 2 (only when swap/zram is enabled on the scope) compresses cold anonymous
+/// pages into zram so a paused phone takes roughly half as much physical RAM.
+fn adaptive_reclaim_plan(current_bytes: u64, file_bytes: u64, swap_max: Option<&str>, pct: u64) -> Vec<String> {
+    const MIB: u64 = 1024 * 1024;
+    let swap_on = swap_max.is_some_and(|v| v.trim() != "0");
+    let mut plan = Vec::new();
+    let file_target_mb = if file_bytes > 0 {
+        ((file_bytes * 3 / 4) / MIB).clamp(128, 2048)
     } else {
-        "512M swappiness=0\n"
+        512
+    };
+    plan.push(format!("{file_target_mb}M swappiness=0\n"));
+    if swap_on {
+        let pct = pct.clamp(10, 85);
+        let remaining_est = current_bytes.saturating_sub(file_target_mb * MIB);
+        let base = if current_bytes > 0 { remaining_est.max(current_bytes / 2) } else { 512 * MIB };
+        let anon_target_mb = ((base * pct / 100) / MIB).clamp(256, 3072);
+        plan.push(format!("{anon_target_mb}M\n"));
+    }
+    plan
+}
+
+fn write_reclaim(dir: &Path, payload: &str) {
+    let reclaim = dir.join("memory.reclaim");
+    if !reclaim.exists() {
+        return;
+    }
+    // Best-effort hint: partial reclaim returns EAGAIN and kernels without swappiness= return EINVAL.
+    if let Err(e) = std::fs::write(&reclaim, payload) {
+        if payload.contains("swappiness=") {
+            if let Some(size) = payload.split_whitespace().next() {
+                let _ = std::fs::write(&reclaim, format!("{size}\n"));
+            }
+        } else {
+            tracing::debug!(path = %reclaim.display(), "cgroup reclaim skipped: {e}");
+        }
+    }
+}
+
+/// Best-effort clean file-cache reclaim on a phone scope (e.g. right after
+/// reaching Home so one-time boot page cache returns to the host immediately).
+pub(crate) fn reclaim_file_cache(unit: &str, target_mb: u64) {
+    let dir = crate::oom::cgroup_dir(unit);
+    if target_mb == 0 || !dir.join("memory.reclaim").exists() {
+        return;
+    }
+    write_reclaim(&dir, &format!("{target_mb}M swappiness=0\n"));
+}
+
+/// If every active phone scope under x86sim.slice is frozen, reclaim cold pages
+/// from shared GPU helper scopes (`x86sim-mtlvk*.scope`) as well.
+fn reclaim_idle_gpu_helpers(slice_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(slice_dir) else { return };
+    let mut mtlvk_scopes = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("x86sim-") || !name.ends_with(".scope") {
+            continue;
+        }
+        let path = entry.path();
+        if name.starts_with("x86sim-mtlvk") {
+            mtlvk_scopes.push(path);
+        } else if path.join("cgroup.freeze").exists() && !paused_dir(&path) {
+            // Another phone is still actively running; leave shared GPU helpers hot.
+            return;
+        }
+    }
+    for dir in mtlvk_scopes {
+        write_reclaim(&dir, "128M swappiness=0\n");
+        let swap_max = std::fs::read_to_string(dir.join("memory.swap.max")).ok();
+        if swap_max.as_deref().is_some_and(|v| v.trim() != "0") {
+            write_reclaim(&dir, "256M\n");
+        }
     }
 }
 
@@ -85,19 +159,19 @@ fn reclaim_frozen(dir: &Path) {
     if !pause_reclaim_enabled() {
         return;
     }
-    let reclaim = dir.join("memory.reclaim");
-    if !reclaim.exists() {
+    if !dir.join("memory.reclaim").exists() {
         return;
     }
+    let current = std::fs::read_to_string(dir.join("memory.current")).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+    let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+    let file = parse_stat_bytes(&stat, "file");
     let swap_max = std::fs::read_to_string(dir.join("memory.swap.max")).ok();
-    let payload = reclaim_payload(swap_max.as_deref());
-    // Best-effort hint: partial reclaim returns EAGAIN and kernels without swappiness= return EINVAL.
-    if let Err(e) = std::fs::write(&reclaim, payload) {
-        if payload.contains("swappiness=") {
-            let _ = std::fs::write(&reclaim, "512M\n");
-        } else {
-            tracing::debug!(path = %reclaim.display(), "pause reclaim skipped: {e}");
-        }
+    let pct = std::env::var("X86SIM_PAUSE_RECLAIM_PCT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(55);
+    for payload in adaptive_reclaim_plan(current, file, swap_max.as_deref(), pct) {
+        write_reclaim(dir, &payload);
+    }
+    if let Some(slice_dir) = dir.parent() {
+        reclaim_idle_gpu_helpers(slice_dir);
     }
 }
 
@@ -139,10 +213,17 @@ mod tests {
 
     #[test]
     fn pause_reclaim_respects_swap_setting() {
-        assert_eq!(reclaim_payload(None), "512M swappiness=0\n");
-        assert_eq!(reclaim_payload(Some("0\n")), "512M swappiness=0\n");
-        assert_eq!(reclaim_payload(Some("max\n")), "512M\n");
-        assert_eq!(reclaim_payload(Some("1073741824\n")), "512M\n");
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(adaptive_reclaim_plan(1400 * MIB, 900 * MIB, None, 55), vec!["675M swappiness=0\n"]);
+        assert_eq!(adaptive_reclaim_plan(1400 * MIB, 900 * MIB, Some("0\n"), 55), vec!["675M swappiness=0\n"]);
+        assert_eq!(
+            adaptive_reclaim_plan(1400 * MIB, 900 * MIB, Some("max\n"), 55),
+            vec!["675M swappiness=0\n", "398M\n"]
+        );
+        assert_eq!(
+            adaptive_reclaim_plan(3000 * MIB, 1000 * MIB, Some("1073741824\n"), 60),
+            vec!["750M swappiness=0\n", "1350M\n"]
+        );
     }
 
     #[test]
