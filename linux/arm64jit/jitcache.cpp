@@ -466,6 +466,9 @@ static void save_live(Dynarmic::A64::Jit::SharedCode &sc, const char *why) {
     } else {
         unlink(tmp.c_str());
     }
+    // Release the 5-20 MB live descriptor set after persisting so it does not stay pinned in heap.
+    delete g_live_set;
+    g_live_set = nullptr;
 }
 
 static bool autosave_on() {

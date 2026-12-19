@@ -575,6 +575,9 @@ impl Boot {
             set_default("X86SIM_A64_FILETRIM", "8");
             set_default("X86SIM_A64_FILETRIM_SETTLE", "24");
             set_default("X86SIM_A64_AOT_HUGE", "0");
+            set_default("X86SIM_A64_AOT_LIVE", "0");
+            set_default("X86SIM_FIDELITY", "fast");
+            set_default("SIMFB_OUT", "/nonexistent/x86sim-disabled");
             set_default("X86SIM_ASSISTANTD", "dictation");
             set_default("X86SIM_JETSAM_IDLE", "15");
             set_default("X86SIM_JETSAM_IDLE_HOT", "90");
@@ -680,7 +683,7 @@ impl Boot {
         // ends with the reason (exit 1) instead of watching a phone "starting" for good
         let limit: f64 = self.cfg.or("A64_LAUNCH_WAIT", "300").parse().unwrap_or(300.0);
         if self.keep {
-            let launched = await_launch(&|| crate::devlife::running(&dev), &|| !container::launchers(&darling, &dev, &st, &prefix).is_empty(), 60.0, limit, Duration::from_secs(1));
+            let launched = await_launch(&|| crate::devlife::running(&dev), &|| !container::launchers(&darling, &dev, &st, &prefix).is_empty(), 60.0, limit, Duration::from_millis(100));
             if let Err(why) = launched {
                 return Err(self.launch_failed(&dev, &st, &prefix, &darling, &why));
             }
@@ -707,19 +710,22 @@ impl Boot {
             // at home, the scope's disk cap goes back from X86SIM_IO_BOOT_MAX to X86SIM_IO_MAX (container::scope)
             let unit = crate::oom::unit(&st);
             let settle = container::settle_props(&|k| self.cfg.var(k));
-            let post_boot_reclaim_mb: u64 = if self.cfg.var("X86SIM_MOBILE_RUNNER") == "1" && self.cfg.var("X86SIM_POST_BOOT_RECLAIM") != "0" {
-                self.cfg.var("X86SIM_POST_BOOT_RECLAIM_MB").parse().unwrap_or(512)
+            let post_boot_reclaim_mb: Option<u64> = if self.cfg.var("X86SIM_MOBILE_RUNNER") == "1" && self.cfg.var("X86SIM_POST_BOOT_RECLAIM") != "0" {
+                self.cfg.var("X86SIM_POST_BOOT_RECLAIM_MB").parse().ok()
             } else {
-                0
+                Some(0)
             };
+            let post_boot_reclaim_pct: u64 = self.cfg.var("X86SIM_POST_BOOT_RECLAIM_PCT").parse().unwrap_or(75);
             watches.push(std::thread::spawn(move || {
                 crate::bootwatch::guard(&dev, &st, &p, || {
                     if let Some(unit) = unit {
                         if let Some(props) = settle {
                             container::settle_io(&unit, &props);
                         }
-                        if post_boot_reclaim_mb > 0 {
-                            crate::pause::reclaim_file_cache(&unit, post_boot_reclaim_mb);
+                        match post_boot_reclaim_mb {
+                            Some(0) => {}
+                            Some(mb) => crate::pause::reclaim_file_cache(&unit, mb),
+                            None => crate::pause::reclaim_file_cache_pct(&unit, post_boot_reclaim_pct),
                         }
                     }
                 })
@@ -1921,9 +1927,9 @@ mod tests {
         std::fs::create_dir_all(&st1).unwrap();
         std::fs::create_dir_all(&st2).unwrap();
         let bin = d.join("mtlvk");
-        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nread _\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut child = Command::new(&bin).spawn().unwrap();
+        let mut child = Command::new(&bin).stdin(std::process::Stdio::piped()).spawn().unwrap();
         let pid = child.id();
         std::fs::write(st1.join("mtlvk.pid"), format!("{pid}\n")).unwrap();
         std::fs::write(st1.join("mtlvk.sock"), "").unwrap();

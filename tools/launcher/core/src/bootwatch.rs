@@ -33,7 +33,7 @@ const IDLE_CPU: f64 = 5.0;
 const GRACE_S: f64 = 20.0;
 /// the share of the time (%, the scope's io.pressure "some avg10") from which a phone counts as waiting on its disk
 const IO_BOUND: f64 = 25.0;
-const POLL: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_secs(1);
 
 fn env_s(name: &str, default: f64) -> f64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)

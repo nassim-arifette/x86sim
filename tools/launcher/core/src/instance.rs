@@ -526,7 +526,12 @@ pub struct Phones {
 impl Phones {
     /// Every device, its CPU sampled over a second, its SpringBoard probed
     pub fn now() -> Phones {
-        Phones { phones: summaries(1000), limits: crate::limits::status_now().ok(), ..Default::default() }
+        Self::with_sample(1000)
+    }
+
+    /// Every device, sampling CPU over `sample_ms` (0 skips the 1 s CPU sleep for instant state/memory polls).
+    pub fn with_sample(sample_ms: u64) -> Phones {
+        Phones { phones: summaries(sample_ms), limits: crate::limits::status_now().ok(), ..Default::default() }
     }
 }
 

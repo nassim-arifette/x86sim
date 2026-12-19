@@ -13,8 +13,38 @@
 //! the GPU up, so the phone's own work then starts at once (median completion 0.1 ms in the same test).
 
 use metal2vulkan_runtime::{Buffer, Device, MemoryClass};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static LAST_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
+
+fn mono_ns() -> u64 {
+    EPOCH.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+/// Record real GPU work so Dozen keepalive only stays warm during active interaction windows.
+pub fn note_activity() {
+    LAST_ACTIVITY_NS.store(mono_ns().max(1), Ordering::Relaxed);
+}
+
+fn active_window_ns(knob: Option<&str>) -> u64 {
+    let ms = match knob {
+        Some(v) => v.trim().parse::<u64>().unwrap_or(3000),
+        None => 3000,
+    };
+    ms.saturating_mul(1_000_000)
+}
+
+fn should_tick(conns: usize, now_ns: u64, last_ns: u64, window_ns: u64) -> bool {
+    if conns == 0 {
+        return false;
+    }
+    if window_ns == 0 {
+        return true;
+    }
+    last_ns != 0 && now_ns.saturating_sub(last_ns) <= window_ns
+}
 
 /// The period for a device whose driver is `driver` (gpus::Gpu::driver, "Dozen Mesa 27.0.0-devel (...)"):
 /// MTLVK_GPU_KEEPALIVE_MS, else 10 ms on Dozen and none elsewhere.
@@ -44,10 +74,15 @@ pub fn start(device: Device, driver: &str, conns: &'static AtomicUsize) {
             return;
         }
     };
-    eprintln!("mtlvk: GPU keepalive every {} ms while a client is connected (MTLVK_GPU_KEEPALIVE_MS)", every.as_millis());
+    let window_ns = active_window_ns(std::env::var("MTLVK_GPU_KEEPALIVE_WINDOW_MS").ok().as_deref());
+    eprintln!(
+        "mtlvk: GPU keepalive every {} ms (active window {} ms; MTLVK_GPU_KEEPALIVE_MS / MTLVK_GPU_KEEPALIVE_WINDOW_MS)",
+        every.as_millis(),
+        window_ns / 1_000_000
+    );
     let _ = std::thread::Builder::new().name("gpu-keepalive".into()).spawn(move || loop {
         std::thread::sleep(every);
-        if conns.load(Ordering::Relaxed) == 0 {
+        if !should_tick(conns.load(Ordering::Relaxed), mono_ns(), LAST_ACTIVITY_NS.load(Ordering::Relaxed), window_ns) {
             continue;
         }
         let tick = || -> Result<(), metal2vulkan_runtime::Error> {
@@ -78,6 +113,10 @@ mod tests {
         assert_eq!(period("Dozen Mesa 27.0.0-devel (git-66277bac0e)", None), Some(Duration::from_millis(10)));
         assert_eq!(period("RADV", None), None);
         assert_eq!(period("NVIDIA", Some("25")), Some(Duration::from_millis(25)));
+        assert!(super::should_tick(1, 2_000_000_000, 1_000_000_000, 3_000_000_000));
+        assert!(!super::should_tick(1, 5_000_000_000, 1_000_000_000, 3_000_000_000));
+        assert!(!super::should_tick(0, 2_000_000_000, 1_000_000_000, 3_000_000_000));
+        assert!(super::should_tick(1, 9_000_000_000, 0, 0));
         assert_eq!(period("Dozen", Some("0")), None);
         assert_eq!(period("Dozen", Some("soon")), None);
     }
