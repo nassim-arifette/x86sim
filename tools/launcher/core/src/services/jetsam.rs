@@ -165,6 +165,10 @@ pub struct Config {
     audio_out: PathBuf,
     /// parked executables (X86SIM_A64_SLIM_PARK) hold next to no memory
     parked: Vec<String>,
+    /// device `.home-reached` marker (None in synthetic tests without X86SIM_DEVICE)
+    home_marker: Option<PathBuf>,
+    /// wait for `.home-reached` before reclaiming daemons/apps (avoids killing first-boot setup)
+    wait_home: bool,
 }
 
 impl Config {
@@ -191,6 +195,12 @@ impl Config {
         let park = env("X86SIM_A64_SLIM_PARK")
             .or_else(|| crate::simctl::Dev::new(&device).sim_env("X86SIM_A64_SLIM_PARK"))
             .unwrap_or_default();
+        let wait_home = match env("X86SIM_JETSAM_WAIT_HOME").as_deref() {
+            Some("0" | "false" | "off" | "no") => false,
+            Some("1" | "true" | "on" | "yes") => true,
+            _ => env("X86SIM_MOBILE_RUNNER").as_deref() == Some("1"),
+        };
+        let home_marker = (!device.as_os_str().is_empty()).then(|| crate::instance::home_marker(&device));
         Ok(Config {
             knobs,
             dir: Path::new(&prefix).join("private/var/run/x86sim-suspended"),
@@ -209,6 +219,8 @@ impl Config {
             dbg_dir: simenv("X86SIM_A64_DEBUG_DIR"),
             audio_out: PathBuf::from(env("X86SIM_STATE").unwrap_or_default()).join("simaudio-out"),
             parked: park.trim().split(',').filter(|k| !k.is_empty()).map(str::to_string).collect(),
+            home_marker,
+            wait_home,
         })
     }
 
@@ -726,6 +738,27 @@ impl Jetsam {
         lines
     }
 
+    /// Whether this boot is still waiting to reach Home before aggressive reclamation runs.
+    /// On a fresh device (`.home-reached` absent), killing first-boot daemons such as
+    /// `com.apple.datamigrator` or `containermanagerd` before SpringBoard reaches Home can
+    /// stall first boot. On subsequent boots, wait until `.home-reached` is refreshed for
+    /// this boot (or up to 60 s fallback when bootwatch is off).
+    fn waiting_for_home(&self, now: f64, fs: Option<&Front>) -> bool {
+        if !self.cfg.wait_home {
+            return false;
+        }
+        let Some(marker) = &self.cfg.home_marker else {
+            return false;
+        };
+        if fs.is_some_and(|f| f.front.is_some()) {
+            return false;
+        }
+        match mtime(marker) {
+            None => true,
+            Some(mt) => mt + 1.0 < self.start && now - self.start < 60.0,
+        }
+    }
+
     /// One sweep: reclaims what is due (status: prints what would be and when). Returns the Linux pids killed.
     pub fn sweep(&mut self, w: &mut dyn World, verbose: bool, status: bool) -> Vec<i64> {
         let now = w.now();
@@ -751,6 +784,13 @@ impl Jetsam {
             } else if status {
                 println!("  parked {:<40} pid {dpid}", name_of(&p.exe));
             }
+        }
+        let fs_boot = w.front_state();
+        if self.waiting_for_home(now, fs_boot.as_ref()) {
+            if status {
+                println!("  waiting for home screen (.home-reached): reclamation paused");
+            }
+            return vec![];
         }
         let mut app_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].exe.contains(".app/") && !rows[i].exe.contains(".appex/") && !has_any(&rows[i].exe, NEVER)).collect();
         // issue #60: no app is reclaimed while a UI test's runner lives (Apple's simulator has no jetsam in a test)
@@ -1218,5 +1258,48 @@ mod tests {
         assert!(sweep(&mut j, 1613.0, false).is_empty());
         assert_eq!(sweep(&mut j, 1645.0, false), [101, 102, 103, 104]);
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn first_boot_waits_for_home_before_reclaiming_daemons() {
+        let dev = std::env::temp_dir().join(format!("x86sim-jetsam-firstboot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dev);
+        std::fs::create_dir_all(dev.join("data")).unwrap();
+        let marker = crate::instance::home_marker(&dev);
+        let mut knobs: HashMap<&'static str, f64> = KNOBS.into_iter().collect();
+        knobs.insert("IDLE", 15.0);
+        let cfg = Config {
+            data: dev.join("data"),
+            knobs,
+            daemons: true,
+            demand: ["com.apple.datamigrator".into()].into_iter().collect(),
+            home_marker: Some(marker.clone()),
+            wait_home: true,
+            ..Default::default()
+        };
+        let mut j = Jetsam::new(cfg.clone(), 1000.0);
+        let sweep = |j: &mut Jetsam, now: f64| {
+            let s = Sweep {
+                now,
+                procs: vec![(1, 101, "/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator".into(), 1001.0, 0.0)],
+                jetsam: Some(vec![(1, 1002.0, vec![0, 3])]),
+                susp: Some(vec![]),
+                front: None,
+                fresh: None,
+                start_of: HashMap::new(),
+                status: false,
+                verbose: false,
+            };
+            j.sweep(&mut Simulated { cfg: cfg.clone(), s, killed: vec![] }, false, false)
+        };
+        // Fresh boot (no .home-reached): datamigrator stays alive even past IDLE (15s).
+        assert!(sweep(&mut j, 1005.0).is_empty());
+        assert!(sweep(&mut j, 1041.0).is_empty());
+        // Once .home-reached is written, idle grace starts cleanly and then reclaims it.
+        std::fs::write(&marker, "1234").unwrap();
+        let now_after = mtime(&marker).unwrap() + 1.0;
+        assert!(sweep(&mut j, now_after).is_empty());
+        assert_eq!(sweep(&mut j, now_after + 20.0), [101]);
+        std::fs::remove_dir_all(&dev).unwrap();
     }
 }
