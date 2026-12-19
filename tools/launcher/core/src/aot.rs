@@ -154,7 +154,10 @@ impl Default for Config {
             follow_features: false,
             test_prefix: s.join("a64testprefix"),
             train_until: None,
-            hot_split_pct: 0,
+            hot_split_pct: std::env::var("X86SIM_AOT_HOT_SPLIT_PCT")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(|| if std::env::var("X86SIM_MOBILE_RUNNER").as_deref() == Ok("1") { 20 } else { 0 }),
         }
     }
 }

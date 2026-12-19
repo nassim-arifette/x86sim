@@ -102,9 +102,9 @@ fn tools() -> Value {
     let after = json!({"type": "string", "enum": ["full", "diff", "none"], "description": "what to answer with after the action settled: the whole screen (default), only what changed, or nothing"});
     let mut t = json!([
         {"name": "phones_list", "description": "Every device, as the hub shows it: name, model, iOS version and whether it is installed, state (off / starting / running / stopping, or unresponsive: its processes run but SpringBoard has not answered for 10 s or more, restart it with sim_restart), home screen reached, memory (MB), CPU %, processes, uptime; the GPU helper's memory and the GPU it renders on (gpu_name, gpu_id; sim_gpu); responsive (SpringBoard answers; null while not known), locked (the Lock Screen is up: sim_system unlock; from the last few seconds' check) and hung (running, but SpringBoard has not answered for 10 s or more: restart the device).",
-         "inputSchema": {"type": "object", "properties": {}}},
+         "inputSchema": {"type": "object", "properties": {"sample_cpu": {"type": "boolean", "description": "Sample CPU % over 1 s (default true; set false for instant state/memory polling)"}}}},
         {"name": "sim_status", "description": "Same as phones_list (kept for older clients).",
-         "inputSchema": {"type": "object", "properties": {}}},
+         "inputSchema": {"type": "object", "properties": {"sample_cpu": {"type": "boolean", "description": "Sample CPU % over 1 s (default true; set false for instant state/memory polling)"}}}},
         {"name": "features_list", "description": "List a device's optional features: id, title, on/off, default, measured memory cost (MB) and whether it is paid every boot or only when used. Changes apply at the next boot.",
          "inputSchema": {"type": "object", "properties": {"phone": phone}}},
         {"name": "feature_get", "description": "Whether one feature is on.",
@@ -304,14 +304,26 @@ fn bad_values(props: &Value, args: &Value) -> Option<String> {
     None
 }
 
+/// Cached Instance lookups keyed by phone argument, invalidated whenever `var/` or the device's `sim.env` mtime changes.
+static PHONE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (Option<std::time::SystemTime>, Option<std::time::SystemTime>, instance::Instance)>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// The phone a call is about: phone / device argument, else the only running phone, else the configured one.
 fn phone_of(a: &Value, cfg: &aot::Config) -> anyhow::Result<instance::Instance> {
     let key = a["phone"].as_str().or(a["device"].as_str());
     if let Some(k) = key {
+        let var_mtime = std::fs::metadata(aot::repo_root().join("var")).and_then(|m| m.modified()).ok();
+        if let Some((cached_var, cached_env, inst)) = PHONE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(k).cloned() {
+            let env_mtime = std::fs::metadata(inst.dir.join("sim.env")).and_then(|m| m.modified()).ok();
+            if cached_var == var_mtime && cached_env == env_mtime && inst.dir.is_dir() {
+                return Ok(inst);
+            }
+        }
         if let Some(e) = instance::ambiguous_error(k) {
             anyhow::bail!(e);
         }
-        return instance::find(k).ok_or_else(|| {
+        let inst = instance::find(k).ok_or_else(|| {
             let names = instance::list().iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(", ");
             if names.is_empty() {
                 // a copy of x86sim mcp outside the checkout (a worktree's build) finds no var/ of devices
@@ -319,7 +331,10 @@ fn phone_of(a: &Value, cfg: &aot::Config) -> anyhow::Result<instance::Instance> 
             } else {
                 anyhow::anyhow!("no device {k:?} (devices: {names})")
             }
-        });
+        })?;
+        let env_mtime = std::fs::metadata(inst.dir.join("sim.env")).and_then(|m| m.modified()).ok();
+        PHONE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(k.to_string(), (var_mtime, env_mtime, inst.clone()));
+        return Ok(inst);
     }
     let running: Vec<_> = instance::summaries_unprobed(0).into_iter().filter(|s| s.state != "off").collect();
     if running.len() == 1 {
@@ -539,7 +554,8 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
         return r.map(|t| Answer::Text(t, None));
     }
     if matches!(name, "phones_list" | "sim_status") {
-        return Ok(Answer::Json(x86sim_core::json::value(&instance::Phones::now())?));
+        let sample_ms = if a["sample_cpu"].as_bool() == Some(false) { 0 } else { 1000 };
+        return Ok(Answer::Json(x86sim_core::json::value(&instance::Phones::with_sample(sample_ms))?));
     }
     if name == "sim_devices" {
         return Ok(Answer::Json(json!({"devices": instance::list().into_iter().map(|i| json!({"name": i.name, "id": i.id, "label": format!("{} · {}", i.model, i.name), "path": i.dir, "os": i.ios, "installed": i.runtime_present, "unavailable": i.unavailable})).collect::<Vec<_>>(),
@@ -775,10 +791,11 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
             json!({"phone": inst.name, "stopped": true})
         }
         "snapshot" => {
-            let prev = ax::last(&inst);
+            let want_diff = a["diff"].as_bool().unwrap_or(false);
+            let prev = want_diff.then(|| ax::last(&inst)).flatten();
             let snap = ax::snapshot(&inst, ax::SnapOpts { all: a["all"].as_bool().unwrap_or(false), ocr: a["ocr"].as_bool().unwrap_or(false), ..Default::default() })?;
             seen(&inst, &snap);
-            let text = match (a["diff"].as_bool().unwrap_or(false), prev) {
+            let text = match (want_diff, prev) {
                 (true, Some(p)) => snap.diff(&p),
                 _ => snap.text(),
             };

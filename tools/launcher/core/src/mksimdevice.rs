@@ -214,12 +214,19 @@ struct DevType {
     platform: String,
 }
 
-fn device_type(root: &Path, dev: &Path) -> Result<DevType> {
+fn device_type(root: &Path, dev: &Path, env: &Env) -> Result<DevType> {
     let model = std::fs::read_to_string(dev.join("model")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "iPhone 17".into());
     let mut types: HashMap<String, DevType> = serde_json::from_slice(&std::fs::read(root.join("cli/lib/devicetypes-a64.json"))?)?;
     let mut dt = types.remove(&model).with_context(|| format!("unknown model {model:?}"))?;
-    // fidelity "fast": a 3x model's screen at 2x (the same points in 4/9 of the pixels, as Apple's "at 1080p" types)
-    if std::fs::read_to_string(dev.join("fidelity")).is_ok_and(|f| f.trim() == "fast") && dt.scale.parse::<f64>().ok() == Some(3.0) {
+    // fidelity "fast": a 3x model's screen at 2x (the same points in 4/9 of the pixels, as Apple's "at 1080p" types).
+    // Per-device `<device>/fidelity` wins; otherwise X86SIM_FIDELITY=fast (default under X86SIM_MOBILE_RUNNER=1 unless native).
+    let file_fidelity = std::fs::read_to_string(dev.join("fidelity")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let fast = match file_fidelity.as_deref() {
+        Some("fast") => true,
+        Some(_) => false,
+        None => env.val("X86SIM_FIDELITY") == Some("fast") || (env.is("X86SIM_MOBILE_RUNNER", "1") && env.val("X86SIM_FIDELITY") != Some("native")),
+    };
+    if fast && dt.scale.parse::<f64>().ok() == Some(3.0) {
         let two_thirds = |s: &str| (s.parse::<i64>().unwrap_or(0) * 2 / 3).to_string();
         (dt.w, dt.h) = (two_thirds(&dt.w), two_thirds(&dt.h));
         dt.scale = "2.000000".into();
@@ -814,7 +821,7 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     }
 
     // the device type's capabilities (cli/lib/devicetype-<model>.json) as a plist for MobileGestalt
-    let dt = device_type(&root, &dev)?;
+    let dt = device_type(&root, &dev, env)?;
     let caps_path = dev.join("capabilities.plist");
     let mut caps: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("cli/lib").join(&dt.json))?)?;
     let disp = fit_display(&mut caps, &dt);
@@ -993,7 +1000,7 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     for (k, v) in &env.0 {
         if (k.starts_with("X86SIM_A64_") && k != "X86SIM_A64_EXE" && k != "X86SIM_A64_LOG")
             || ["X86SIM_METAL_RETARGET", "X86SIM_METAL_FBFETCH", "X86SIM_METAL_ERRLOG"].contains(&k.as_str())
-            || ["SIMFB_HZ", "SIMFB_MAX_INFLIGHT", "SIMFB_BEGIN_WAIT_MS", "DARLING_RPC_SPIN", "X86SIM_SCRATCH", "X86SIM_OSLOG", "X86SIM_OSLOG_DIR"].contains(&k.as_str())
+            || ["SIMFB_HZ", "SIMFB_OUT", "SIMFB_RING_IDLE_MS", "SIMFB_LAZY_MS", "SIMFB_MAX_INFLIGHT", "SIMFB_BEGIN_WAIT_MS", "DARLING_RPC_SPIN", "X86SIM_SCRATCH", "X86SIM_OSLOG", "X86SIM_OSLOG_DIR", "X86SIM_MOBILE_RUNNER"].contains(&k.as_str())
         {
             sim.put(k, v.clone());
         }

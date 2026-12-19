@@ -1538,8 +1538,12 @@ static void file_trim_once() {
             }
         }
     }
+    static bool advised_random = false;
+    const bool do_random = !advised_random && getenv("X86SIM_MOBILE_RUNNER") && *getenv("X86SIM_MOBILE_RUNNER") == '1';
+    if (do_random) advised_random = true;
     std::vector<u64> cs;
     for (const V &m : v) {
+        if (do_random) madvise((void *)m.a, m.b - m.a, MADV_RANDOM);
         if (m.kind == 1) { madvise((void *)m.a, m.b - m.a, MADV_DONTNEED); continue; }
         st.ok = true;
         const bool scanned = present_file_chunks(pm, m.a, m.b, cs);
@@ -2047,7 +2051,7 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
 static u32 g_conf_key_bits;         // hash of its code-shaping settings (0: none)
 // Knobs that never change translated code (keep in step with core/src/jitconf.rs RUNTIME_ONLY)
 static const char *const kRuntimeOnly[] = {
-    "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE", "AOT",
+    "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE", "AOT", "AOT_LIVE",
     "JITCACHE", "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG",
     "UNMAPLOG", "CHECKLOG", "ICLOG", "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME",
     "FILETRIM", "FILETRIM_LOG", "FILETRIM_TICK", "FILETRIM_SETTLE", "MALLOC_TRIM", "GHEAP_SCAVENGE", "GHEAP_SCAVENGE_KB", "GHEAP_RELEASE", "ABORT_MSG", "ABORT_STRINGS", "ABORT_TSD",

@@ -40,7 +40,7 @@ fn set(dir: &Path, on: bool) -> Result<()> {
         if std::fs::read_to_string(dir.join("cgroup.events")).ok().as_deref().and_then(frozen) == Some(on) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(2));
     }
     // freezing waits for every task to reach a stop point (one in an uninterruptible disk read takes a moment): the
     // freeze is set and completes by itself
@@ -107,8 +107,9 @@ fn write_reclaim(dir: &Path, payload: &str) {
         return;
     }
     // Best-effort hint: partial reclaim returns EAGAIN and kernels without swappiness= return EINVAL.
+    // Only retry without swappiness= on EINVAL so EAGAIN during a clean file reclaim never triggers swap.
     if let Err(e) = std::fs::write(&reclaim, payload) {
-        if payload.contains("swappiness=") {
+        if payload.contains("swappiness=") && e.raw_os_error() == Some(libc::EINVAL) {
             if let Some(size) = payload.split_whitespace().next() {
                 let _ = std::fs::write(&reclaim, format!("{size}\n"));
             }
@@ -125,6 +126,25 @@ pub(crate) fn reclaim_file_cache(unit: &str, target_mb: u64) {
     if target_mb == 0 || !dir.join("memory.reclaim").exists() {
         return;
     }
+    write_reclaim(&dir, &format!("{target_mb}M swappiness=0\n"));
+}
+
+/// Best-effort dynamic clean file-cache reclaim sized as a percentage of the scope's
+/// current `memory.stat:file` bytes (`swappiness=0`, zero swap I/O).
+pub(crate) fn reclaim_file_cache_pct(unit: &str, pct: u64) {
+    const MIB: u64 = 1024 * 1024;
+    let dir = crate::oom::cgroup_dir(unit);
+    if pct == 0 || !dir.join("memory.reclaim").exists() {
+        return;
+    }
+    let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+    let file_bytes = parse_stat_bytes(&stat, "file");
+    let pct = pct.clamp(10, 95);
+    let target_mb = if file_bytes > 0 {
+        ((file_bytes * pct / 100) / MIB).clamp(128, 4096)
+    } else {
+        512
+    };
     write_reclaim(&dir, &format!("{target_mb}M swappiness=0\n"));
 }
 

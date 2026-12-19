@@ -453,6 +453,9 @@ struct Mirror {
 /// x86Sim: the unit `Mirror::to_host` compares (a cache line); in one that changed, the 4-byte words that did are stored.
 const MIRROR_CHUNK: usize = 64;
 
+static KEEP_MIRROR_SENT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MTLVK_KEEP_MIRROR_SENT").ok().as_deref() == Some("1"));
+static DUMP_FAILED_LIBS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MTLVK_DUMP_FAILED").ok().as_deref() == Some("1"));
+
 impl Mirror {
     fn to_gpu(&self) {
         let Some(c) = self.buffer.contents() else { return };
@@ -498,15 +501,21 @@ impl Mirror {
         let parts = if self.len >= MIRROR_PAR_MIN { *MIRROR_THREADS } else { 1 };
         if parts <= 1 {
             to_host_range(gpu, &mut sent, self.ptr);
-            return;
+        } else {
+            let per = self.len.div_ceil(parts).next_multiple_of(MIRROR_CHUNK);
+            std::thread::scope(|sc| {
+                for (k, (g, s)) in gpu.chunks(per).zip(sent.chunks_mut(per)).enumerate() {
+                    let host = self.ptr + k * per;
+                    sc.spawn(move || to_host_range(g, s, host));
+                }
+            });
         }
-        let per = self.len.div_ceil(parts).next_multiple_of(MIRROR_CHUNK);
-        std::thread::scope(|sc| {
-            for (k, (g, s)) in gpu.chunks(per).zip(sent.chunks_mut(per)).enumerate() {
-                let host = self.ptr + k * per;
-                sc.spawn(move || to_host_range(g, s, host));
-            }
-        });
+        // `to_gpu()` overwrites `sent` completely on the next commit; release idle shadow buffers
+        // (12.7 MB per full-screen surface on Dozen) so static/paused phones don't pin 40-100 MB PSS.
+        if !*KEEP_MIRROR_SENT {
+            sent.clear();
+            sent.shrink_to_fit();
+        }
     }
 }
 
@@ -1285,7 +1294,9 @@ impl State {
                             eprintln!("mtlvk: library {id:#x}: {len} bytes, functions {names:?}");
                         }
                         self.objs.insert(id, Obj::Lib(l));
-                        self.lib_bytes.insert(id, data.to_vec());
+                        if *DUMP_FAILED_LIBS {
+                            self.lib_bytes.insert(id, data.to_vec());
+                        }
                     }
                     Err(e) => {
                         eprintln!("mtlvk: LIB_NEW {id:#x} ({len} bytes): {e}");
@@ -2031,6 +2042,7 @@ impl State {
     }
 
     fn cb_commit(&mut self, queue: u64, id: u64, r: &mut Rd) -> Res<()> {
+        crate::keepalive::note_activity();
         let q = match self.objs.get(&queue) {
             Some(Obj::Queue(q)) => q.clone(),
             _ => return Err(format!("no queue {queue:#x}")),

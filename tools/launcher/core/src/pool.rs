@@ -956,7 +956,7 @@ pub fn wait_home(id: &str, secs: u64, log: &mut dyn FnMut(&str)) -> Result<()> {
             }
         }
         anyhow::ensure!(t0.elapsed().as_secs() < secs, "{id}: no home screen after {secs} s");
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 

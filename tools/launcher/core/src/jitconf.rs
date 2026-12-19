@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Knobs that never change translated code (keep in step with host.cpp kRuntimeOnly)
 #[rustfmt::skip]
 pub const RUNTIME_ONLY: &[&str] = &[
-    "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE", "AOT", "JITCACHE",
+    "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE", "AOT", "AOT_LIVE", "JITCACHE",
     "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG", "UNMAPLOG", "CHECKLOG", "ICLOG",
     "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME", "FILETRIM", "FILETRIM_LOG", "FILETRIM_TICK",
     "FILETRIM_SETTLE", "MALLOC_TRIM", "GHEAP_SCAVENGE", "GHEAP_SCAVENGE_KB",
