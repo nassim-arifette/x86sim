@@ -74,6 +74,13 @@ const u64 g_release_min = [] {
     const char *e = getenv("X86SIM_A64_GHEAP_RELEASE");
     return e && *e ? strtoull(e, nullptr, 0) : 4096ull;
 }();
+const u64 g_scavenge_min = [] {
+    if (const char *e = getenv("X86SIM_A64_GHEAP_SCAVENGE_KB"); e && *e) {
+        return strtoull(e, nullptr, 0) << 10;
+    }
+    const char *mr = getenv("X86SIM_MOBILE_RUNNER");
+    return (mr && *mr == '1' ? 64ull : 256ull) << 10;
+}();
 
 std::mutex g_large_mu;
 std::unordered_map<u64, u64> g_large;  // address -> mapped size
@@ -185,7 +192,7 @@ void scavenge(int c) {
     Global &g = g_global[c];
     const u64 sz = g_class_size[c];
     std::lock_guard l(g.mu);
-    if (g.nfree * sz < (256u << 10) || g.nfree < g.scavenged_at + g.scavenged_at / 4) return;
+    if (g.nfree * sz < g_scavenge_min || g.nfree < g.scavenged_at + g.scavenged_at / 4) return;
     std::vector<u64> v; v.reserve(g.nfree);
     for (FreeBlock *b = g.free; b; b = b->next) v.push_back((u64)b);
     std::sort(v.begin(), v.end());

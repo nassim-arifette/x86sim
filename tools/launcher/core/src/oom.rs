@@ -32,11 +32,76 @@ pub(crate) fn unit(st: &Path) -> Option<String> {
     std::fs::read_to_string(st.join(SCOPE)).ok().map(|s| s.trim().to_string()).filter(|s| s.ends_with(".scope") && !s.contains('/'))
 }
 
+fn parse_uid_from_runtime_dir(dir: &str) -> Option<u32> {
+    dir.trim_end_matches('/').strip_prefix("/run/user/")?.parse::<u32>().ok()
+}
+
+fn parse_uid_from_cgroup(cgroup: &str) -> Option<u32> {
+    for line in cgroup.lines() {
+        let path = line.rsplit_once(':').map(|(_, p)| p).unwrap_or(line);
+        for seg in path.split('/') {
+            if let Some(id) = seg.strip_prefix("user-").and_then(|s| s.strip_suffix(".slice")) {
+                if let Ok(uid) = id.parse::<u32>() {
+                    return Some(uid);
+                }
+            }
+            if let Some(id) = seg.strip_prefix("user@").and_then(|s| s.strip_suffix(".service")) {
+                if let Ok(uid) = id.parse::<u32>() {
+                    return Some(uid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_host_uid_from_uid_map(uid_map: &str, inner_uid: u32) -> Option<u32> {
+    for line in uid_map.lines() {
+        let mut cols = line.split_whitespace();
+        let inside: u32 = cols.next()?.parse().ok()?;
+        let outside: u32 = cols.next()?.parse().ok()?;
+        let len: u32 = cols.next()?.parse().ok()?;
+        if inner_uid >= inside && (inner_uid - inside) < len {
+            return outside.checked_add(inner_uid - inside);
+        }
+    }
+    None
+}
+
+fn user_slice_candidates(inner_uid: u32, runtime_dir: Option<&str>, uid_map: Option<&str>, self_cgroup: Option<&str>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(4);
+    let mut push = |u: Option<u32>| {
+        if let Some(uid) = u {
+            if !out.contains(&uid) {
+                out.push(uid);
+            }
+        }
+    };
+    // Prefer the systemd user manager's UID (XDG_RUNTIME_DIR) and host-mapped UID (uid_map / self cgroup)
+    // before inner getuid(): inside `unshare -Urm`, getuid() returns 0 while scopes live under user-<host_uid>.slice.
+    push(runtime_dir.and_then(parse_uid_from_runtime_dir));
+    push(uid_map.and_then(|m| parse_host_uid_from_uid_map(m, inner_uid)));
+    push(self_cgroup.and_then(parse_uid_from_cgroup));
+    push(Some(inner_uid));
+    out
+}
+
 /// A scope's cgroup directory (under the user manager's x86sim.slice)
 pub(crate) fn cgroup_dir(unit: &str) -> std::path::PathBuf {
     // SAFETY: plain libc call.
-    let uid = unsafe { libc::getuid() };
-    format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/x86sim.slice/{unit}").into()
+    let inner_uid = unsafe { libc::getuid() };
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map").ok();
+    let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
+    let candidates = user_slice_candidates(inner_uid, runtime_dir.as_deref(), uid_map.as_deref(), self_cgroup.as_deref());
+    let path_for = |uid: u32| PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/x86sim.slice/{unit}"));
+    if let Some(p) = candidates.iter().map(|&u| path_for(u)).find(|p| p.exists()) {
+        return p;
+    }
+    if let Some(&uid) = candidates.iter().find(|&&u| Path::new(&format!("/sys/fs/cgroup/user.slice/user-{u}.slice/user@{u}.service")).is_dir()) {
+        return path_for(uid);
+    }
+    path_for(candidates[0])
 }
 
 /// #308: a phone's scope (`.../x86sim.slice/x86sim-N.scope`) from a process's cgroup (boot::proc::Proc::cgroup), its
@@ -203,5 +268,27 @@ Out of memory: Killed process 1644955 (darlingserver) total-vm:10979740kB, anon-
         assert_eq!(p, [10, 11, 12]);
         assert!(cgroup_pids(&d.join("gone")).is_none());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn user_slice_uid_resolves_across_userns() {
+        assert_eq!(parse_uid_from_runtime_dir("/run/user/1000"), Some(1000));
+        assert_eq!(parse_uid_from_runtime_dir("/run/user/1000/"), Some(1000));
+        assert_eq!(parse_uid_from_runtime_dir("/tmp/runtime"), None);
+
+        assert_eq!(parse_host_uid_from_uid_map("         0       1000          1\n", 0), Some(1000));
+        assert_eq!(parse_host_uid_from_uid_map("         0          0 4294967295\n", 1000), Some(1000));
+
+        assert_eq!(parse_uid_from_cgroup("0::/user.slice/user-1000.slice/session-2.scope\n"), Some(1000));
+        assert_eq!(parse_uid_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/foo.scope\n"), Some(1000));
+        assert_eq!(parse_uid_from_cgroup("0::/\n"), None);
+
+        // Inside `unshare -Urm` (inner uid 0, host uid 1000): 1000 must precede 0.
+        assert_eq!(
+            user_slice_candidates(0, Some("/run/user/1000"), Some("0 1000 1\n"), Some("0::/user.slice/user-1000.slice/session-1.scope\n")),
+            vec![1000, 0]
+        );
+        // Even without XDG_RUNTIME_DIR, uid_map resolves 0 -> 1000.
+        assert_eq!(user_slice_candidates(0, None, Some("0 1000 1\n"), Some("0::/\n")), vec![1000, 0]);
     }
 }

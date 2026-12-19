@@ -768,15 +768,54 @@ impl Boot {
         fail(1, msg)
     }
 
+    /// Find an already-running mtlvk helper in a sibling state dir (`var/run-a64*`)
+    /// serving the same GPU, so parallel phone starts share one helper instead of
+    /// spawning duplicate mtlvk scopes and GPU contexts.
+    fn find_sibling_mtlvk(var_dir: &Path, own_st: &Path, key: &str, want_gpu: &str) -> Option<PathBuf> {
+        const SOCKADDR_PATH_MAX: usize = 104;
+        let want_name = format!("mtlvk{key}.sock");
+        let list = crate::gpu::list().ok();
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(var_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("run-a64")))
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            if same_path(&dir, own_st) {
+                continue;
+            }
+            for (_, sock) in crate::gpu::helpers_in(&dir) {
+                let helper = crate::gpu::helper_of_socket(&sock);
+                let matches = match helper.as_ref() {
+                    Some(h) => crate::gpu::serves(Some(h), want_gpu, list.as_deref()),
+                    None => sock.file_name().is_some_and(|n| n == want_name.as_str()),
+                };
+                if !matches {
+                    continue;
+                }
+                let resolved = std::fs::canonicalize(&sock).unwrap_or(sock);
+                if resolved.as_os_str().len() < SOCKADDR_PATH_MAX {
+                    return Some(resolved);
+                }
+            }
+        }
+        None
+    }
+
     /// The GPU helper this boot renders through (sets X86SIM_MTLVK_SOCKET, or X86SIM_METAL=0); returns mtlvk's path
     fn gpu_helper(&mut self, st: &Path, prefix: &Path) -> Option<PathBuf> {
         // the boot's own environment first, then the phone's setting, then x86sim.env (a host-wide default only)
         let given = self.cfg.env.get("MTLVK_DEVICE_ID").cloned().unwrap_or_default();
-        let id = mtlvk::device_id(&given, &crate::instance::load_settings(&self.d.dev).gpu)
+        let settings = crate::instance::load_settings(&self.d.dev);
+        let id = mtlvk::device_id(&given, &settings.gpu)
             .or_else(|| Some(self.cfg.var("MTLVK_DEVICE_ID")).filter(|v| !v.is_empty()));
         if let Some(id) = &id {
             self.cfg.set("MTLVK_DEVICE_ID", id);
         }
+        let want = id.as_deref().unwrap_or("auto");
         let key = mtlvk::key(id.as_deref(), Some(&self.cfg.var("MTLVK_DEVICE")));
         let m = crate::rundir::sockets(st).join(format!("mtlvk{key}"));
         let sock = |b: &Path| PathBuf::from(format!("{}.sock", b.display()));
@@ -812,6 +851,23 @@ impl Boot {
             }
             return Some(bin);
         }
+        // Serialize parallel boots across sibling state dirs so simultaneous multi-phone starts
+        // share a single mtlvk helper per GPU instead of spawning duplicate scopes/VRAM contexts.
+        let share_enabled = settings.share_mtlvk && self.cfg.var("X86SIM_SHARE_MTLVK") != "0";
+        let _share_lock = if share_enabled {
+            let var_dir = st.parent().unwrap_or(st);
+            let lock_base = var_dir.join(format!(".mtlvk-share{key}"));
+            let guard = mtlvk::lock(&lock_base);
+            if let Some(sibling) = Self::find_sibling_mtlvk(var_dir, st, &key, want) {
+                let s = sibling.to_string_lossy().into_owned();
+                self.cfg.set("X86SIM_MTLVK_SOCKET", &s);
+                info!("sharing mtlvk at {s} (parallel boot), Metal for: {}", self.cfg.var("X86SIM_METAL"));
+                return Some(bin);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         self.cfg.set("X86SIM_MTLVK_SOCKET", sock(&m).to_string_lossy());
         // (held until the helper is up: the watches of the phones rendering through it wait for this one)
         let held = mtlvk::lock(&m);
@@ -827,6 +883,7 @@ impl Boot {
             }
         }
         drop(held);
+        drop(_share_lock);
         match mtlvk::live(&m) {
             Some(pid) => {
                 // the GPU it serves on, which is not the one asked for when that is missing (#506: cpu without lavapipe)
@@ -888,7 +945,16 @@ impl Boot {
                 jobs.retain(|j| j != "com.apple.corespeechd" && j != "com.apple.campo");
             }
         }
-        let f = jobs::features(dev);
+        let mut f = jobs::features(dev);
+        if mobile_runner
+            && self.cfg.var("X86SIM_PARK_SPOTLIGHT") != "0"
+            && crate::features::load(dev).features.get("spotlight") != Some(&true)
+            && !f.park.iter().any(|p| p == "Spotlight.app")
+        {
+            // Spotlight is the #1 idle RssAnon consumer at Home (~37 MB Anon / ~142 MB PSS);
+            // park it before dyld unless explicitly enabled via features.json or X86SIM_PARK_SPOTLIGHT=0.
+            f.park.push("Spotlight.app".into());
+        }
         if !f.changed.is_empty() {
             info!("features changed from the defaults: {}", f.changed.join(" "));
         }
@@ -1843,5 +1909,33 @@ mod tests {
         let exec_pos = body.find("exec \"/Volumes/SystemRoot").expect("simhost exec missing");
         assert!(link_pos < exec_pos);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn find_sibling_mtlvk_discovers_running_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("x86sim-sib-mtlvk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let st1 = d.join("run-a64-a");
+        let st2 = d.join("run-a64-b");
+        std::fs::create_dir_all(&st1).unwrap();
+        std::fs::create_dir_all(&st2).unwrap();
+        let bin = d.join("mtlvk");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new(&bin).spawn().unwrap();
+        let pid = child.id();
+        std::fs::write(st1.join("mtlvk.pid"), format!("{pid}\n")).unwrap();
+        std::fs::write(st1.join("mtlvk.sock"), "").unwrap();
+        std::fs::write(st1.join("mtlvk.gpu"), r#"{"want":"auto","name":"Test GPU","type":"discrete"}"#).unwrap();
+
+        // Sibling st2 finds st1's helper; st1 does not return itself.
+        let found = Boot::find_sibling_mtlvk(&d, &st2, "", "auto");
+        assert!(found.as_deref().is_some_and(|p| p.ends_with("run-a64-a/mtlvk.sock")), "{found:?}");
+        assert_eq!(Boot::find_sibling_mtlvk(&d, &st1, "", "auto"), None);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
