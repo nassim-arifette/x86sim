@@ -43,6 +43,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -217,6 +218,11 @@ typedef struct {
 	NSArray* cells;
 	NSArray* hwins;              // per window (index = win): @[UIWindow, placed -> window coordinates] for the hit test
 	int hits;                    // hit tests left in this walk
+	NSString* want_exact;        // non-nil for find_exact: short-circuit on first visible, enabled, uncovered exact match
+	NSMutableDictionary* exact_match;
+	id exact_obj;
+	UIWindow* exact_win;
+	BOOL stop;
 } Walk;
 
 NSString* simax_pixel_kind(UIView* v);
@@ -454,6 +460,13 @@ static void emit(Walk* w, id e, int depth, NSString* container) {
 		// a field's placeholder: its label when it has none
 		if (!label && [e respondsToSelector:@selector(placeholder)]) label = str([e placeholder]);
 	}
+	if (w->want_exact) {
+		if (!on || (t & UIAccessibilityTraitNotEnabled)) return;
+		BOOL secure = [role.lowercaseString containsString:@"secure"] || [role.lowercaseString containsString:@"password"]
+			|| ([e respondsToSelector:@selector(isSecureTextEntry)] && ((BOOL(*)(id, SEL))objc_msgSend)(e, @selector(isSecureTextEntry)));
+		BOOL matched = (ident && [ident isEqualToString:w->want_exact]) || (!secure && label && [label isEqualToString:w->want_exact]);
+		if (!matched) return;
+	}
 	if (is(e, @"UISwitch")) value = [[e valueForKey:@"on"] boolValue] ? @"1" : @"0";
 	NSMutableDictionary* d = [NSMutableDictionary dictionary];
 	// a switch element that is a whole row (a SwiftUI Toggle in a Form: label and switch, one element): a touch at its
@@ -535,6 +548,14 @@ static void emit(Walk* w, id e, int depth, NSString* container) {
 		w->nth[k] = @(n + 1);
 		d[@"key"] = [k stringByAppendingFormat:@"%d", n];
 	}
+	if (w->want_exact) {
+		if ([d[@"covered"] boolValue]) return;
+		w->exact_match = d;
+		w->exact_obj = e;
+		w->exact_win = (w->hwins && w->win >= 0 && w->win < (int)w->hwins.count) ? w->hwins[w->win][0] : nil;
+		w->stop = YES;
+		return;
+	}
 	[w->out addObject:d];
 }
 
@@ -583,6 +604,7 @@ static void emit_empty_list(Walk* w, UIView* v, int depth, NSString* container) 
 
 static void walk_in(Walk* w, id o, int depth, NSString* container);
 static void walk(Walk* w, id o, int depth, NSString* container) {
+	if (w->stop) return;
 	// a game view: SpriteKit / SceneKit add their named nodes (SpriteKit lists label nodes' text by itself); Unity's
 	// reader runs when the view gave no elements of its own (no accessibility plugin)
 	NSUInteger n0 = w->out.count;
@@ -603,7 +625,7 @@ static void walk(Walk* w, id o, int depth, NSString* container) {
 }
 
 static void walk_in(Walk* w, id o, int depth, NSString* container) {
-	if (!o || depth > 80 || --w->budget < 0) return;
+	if (w->stop || !o || depth > 80 || --w->budget < 0) return;
 	if ([w->seen containsObject:[NSValue valueWithPointer:(__bridge void*)o]]) return;
 	[w->seen addObject:[NSValue valueWithPointer:(__bridge void*)o]];
 	if ([o isKindOfClass:[UIView class]]) {
@@ -675,9 +697,12 @@ static void walk_in(Walk* w, id o, int depth, NSString* container) {
 		}
 	}
 	if (step) [w->path addObject:step];
-	for (id c in kids) walk(w, c, depth + 1, here);
+	for (id c in kids) {
+		walk(w, c, depth + 1, here);
+		if (w->stop) break;
+	}
 	if (step) [w->path removeLastObject];
-	if (!leaf && [o isKindOfClass:[UIView class]] && simax_list_without_cells(o)) emit_empty_list(w, o, depth, container);
+	if (!w->stop && !w->want_exact && !leaf && [o isKindOfClass:[UIView class]] && simax_list_without_cells(o)) emit_empty_list(w, o, depth, container);
 }
 
 #if SIMAX_WEB
@@ -1752,9 +1777,12 @@ static BOOL send_touch(UITouch* touch, UITouchPhase phase, CGPoint p) {
 }
 
 // a tap at a point of a window (its own points)
-static BOOL synth_tap(UIWindow* win, CGPoint p) {
+static BOOL synth_tap_ms(UIWindow* win, CGPoint p, int64_t hold_ms) {
+	if (!win) return NO;
 	for (NSString* sel in @[ @"_touchesEvent" ])
 		if (![UIApplication.sharedApplication respondsToSelector:NSSelectorFromString(sel)]) return NO;
+	if (hold_ms < 1) hold_ms = 1;
+	if (hold_ms > 500) hold_ms = 500;
 	UIView* hit = [win hitTest:p withEvent:nil];
 	if (!hit) return NO;
 	UITouch* t = [[UITouch alloc] init];
@@ -1769,7 +1797,7 @@ static BOOL synth_tap(UIWindow* win, CGPoint p) {
 		if ([t respondsToSelector:NSSelectorFromString(@"setGestureView:")]) ((void (*)(id, SEL, id))objc_msgSend)(t, NSSelectorFromString(@"setGestureView:"), hit);
 		if (!send_touch(t, UITouchPhaseBegan, p)) return NO;
 		// the lift comes a moment later on the main queue, as a finger's would (recognizers see a press, then an end)
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, hold_ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 			@try { send_touch(t, UITouchPhaseEnded, p); } @catch (id ex) { alog("touch end: %s", [[ex description] UTF8String]); }
 		});
 	} @catch (id ex) {
@@ -1778,6 +1806,8 @@ static BOOL synth_tap(UIWindow* win, CGPoint p) {
 	}
 	return YES;
 }
+
+static BOOL synth_tap(UIWindow* win, CGPoint p) { return synth_tap_ms(win, p, 80); }
 
 // the window an accessibility element is in (its view's, or its containers' up to a view)
 static UIWindow* window_of(id e) {
@@ -1976,8 +2006,139 @@ static NSDictionary* perform_action(NSDictionary* req) {
 	return r;
 }
 
+static void find_exact(NSDictionary* req, void (^reply)(NSDictionary*));
+static void find_exact_when_ax_loaded(NSDictionary* req, void (^reply)(NSDictionary*), uint64_t until, uint32_t images, uint64_t since) {
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	uint32_t n = _dyld_image_count();
+	if (n != images) images = n, since = now;
+	bool done = ax_initial_load_finished() == 1 || (now - since >= 400 * NSEC_PER_MSEC && uikit_ax_loaded());
+	if (done || now >= until) {
+		find_exact(req, reply);
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		find_exact_when_ax_loaded(req, reply, until, images, since);
+	});
+}
+
+// Fast exact-label / identifier lookup: short-circuits the UIKit walk on the first visible, enabled,
+// uncovered match and skips animating_layer(), FBProcessManager, pixels, hidden, and full tree serialization.
+static void find_exact(NSDictionary* req, void (^reply)(NSDictionary*)) {
+	NSString* label = [req[@"label"] isKindOfClass:[NSString class]] ? req[@"label"] : nil;
+	if (!label.length) { reply(@{ @"error": @"missing label" }); return; }
+	UIApplication* app = UIApplication.sharedApplication;
+	NSString* st = app ? app_state() : @"none";
+	NSMutableDictionary* d = [NSMutableDictionary dictionary];
+	d[@"pid"] = @(getpid());
+	d[@"bundle"] = NSBundle.mainBundle.bundleIdentifier ?: [NSString stringWithUTF8String:getprogname()];
+	d[@"state"] = st;
+	if (!app || (![st isEqualToString:@"active"] && ![st isEqualToString:@"inactive"])) {
+		d[@"found"] = @NO;
+		reply(d);
+		return;
+	}
+	if (![req[@"noax"] boolValue] && load_ax()) {
+		if (ax_initial_load_finished() >= 0) {
+			id tv = req[@"timeout"];
+			double t = [tv isKindOfClass:[NSNumber class]] ? [tv doubleValue] : 5.0;
+			uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+			find_exact_when_ax_loaded(req, reply, now + (uint64_t)(MIN(2.0, MAX(0.1, t * 0.5)) * NSEC_PER_SEC), _dyld_image_count(), now);
+			return;
+		}
+		d[@"ax_fresh"] = @YES;
+	}
+	NSArray* wins = visible_windows();
+	NSMutableArray* ws = [NSMutableArray arrayWithCapacity:wins.count];
+	UIWindow* primary = nil;
+	for (UIWindow* w in wins) {
+		CGRect f = to_screen(w, w.bounds);
+		CGPoint wo = window_origin(w);
+		f = CGRectOffset(f, wo.x, wo.y);
+		NSMutableDictionary* wd = [@{ @"class": NSStringFromClass([w class]), @"level": @(w.windowLevel), @"key": @(w.isKeyWindow),
+			@"frame": @[ @(f.origin.x), @(f.origin.y), @(f.size.width), @(f.size.height) ] } mutableCopy];
+		if (wo.x || wo.y) wd[@"origin"] = @[ @(wo.x), @(wo.y) ];
+		UIWindowScene* sc = w.windowScene;
+		if (sc) wd[@"orient"] = orient_of(sc);
+		id scr = sc ? [sc valueForKey:@"screen"] : nil;
+		if (scr) {
+			CGRect sb = ((CGRect(*)(id, SEL))objc_msgSend)(scr, @selector(bounds));
+			wd[@"screen"] = @[ @(sb.size.width), @(sb.size.height) ];
+			screen_geometry(scr, wd);
+		}
+		[ws addObject:wd];
+		CGFloat area = w.bounds.size.width * w.bounds.size.height, parea = primary.bounds.size.width * primary.bounds.size.height;
+		if (!primary || (w.isKeyWindow && !primary.isKeyWindow) || (!primary.isKeyWindow && area > parea)) primary = w;
+	}
+	d[@"windows"] = ws;
+	CGRect b = screen_bounds();
+	d[@"screen"] = @[ @(b.size.width), @(b.size.height), @(screen_scale()) ];
+	if (primary.windowScene) {
+		d[@"orient"] = orient_of(primary.windowScene);
+		id scr = [primary.windowScene valueForKey:@"screen"];
+		if (scr) {
+			CGRect sb = ((CGRect(*)(id, SEL))objc_msgSend)(scr, @selector(bounds));
+			d[@"screen"] = @[ @(sb.size.width), @(sb.size.height), @(((CGFloat(*)(id, SEL))objc_msgSend)(scr, NSSelectorFromString(@"scale"))) ];
+			screen_geometry(scr, d);
+		}
+	}
+	Walk w = { 0 };
+	w.out = [NSMutableArray array];
+	w.webviews = [NSMutableArray array];
+	w.seen = [NSMutableSet set];
+	w.nth = [NSMutableDictionary dictionary];
+	w.screen = screen_bounds();
+	w.budget = 20000;
+	w.hits = 64;
+	w.want_exact = label;
+	NSMutableArray* hw = [NSMutableArray arrayWithCapacity:wins.count];
+	for (int i = 0; i < (int)wins.count; i++) {
+		w.win = i;
+		w.screen = window_screen(wins[i]);
+		w.off = window_origin(wins[i]);
+		w.rot = window_rot(wins[i], w.screen.size, &w.portrait);
+		[hw addObject:@[ wins[i], [NSValue valueWithCGAffineTransform:from_placed(&w, wins[i])] ]];
+	}
+	w.hwins = hw;
+	for (int i = (int)wins.count - 1; i >= 0 && !w.stop; i--) {
+		w.win = i;
+		w.screen = window_screen(wins[i]);
+		w.off = window_origin(wins[i]);
+		w.rot = window_rot(wins[i], w.screen.size, &w.portrait);
+		w.clip = CGRectIntersection(w.screen, place(&w, to_screen(wins[i], [wins[i] bounds])));
+		walk(&w, wins[i], 0, nil);
+	}
+	if (w.exact_match) {
+		d[@"found"] = @YES;
+		d[@"element"] = w.exact_match;
+		if ([req[@"tap"] boolValue]) {
+			BOOL tapped = NO;
+			if (w.exact_obj && [w.exact_obj respondsToSelector:@selector(accessibilityActivate)]) {
+				@try { tapped = [w.exact_obj accessibilityActivate]; } @catch (id ex) { tapped = NO; }
+			}
+			if (!tapped) {
+				UIWindow* tw = w.exact_win ?: window_of(w.exact_obj);
+				int idx = [w.exact_match[@"win"] intValue];
+				NSArray* hit = w.exact_match[@"hit"];
+				NSArray* fr = w.exact_match[@"frame"];
+				CGPoint pt = hit.count == 2
+					? CGPointMake([hit[0] doubleValue], [hit[1] doubleValue])
+					: CGPointMake([fr[0] doubleValue] + [fr[2] doubleValue] * 0.5, [fr[1] doubleValue] + [fr[3] doubleValue] * 0.5);
+				CGPoint wp = (idx >= 0 && idx < (int)hw.count) ? CGPointApplyAffineTransform(pt, [hw[idx][1] CGAffineTransformValue]) : pt;
+				int64_t hold = [req[@"hold_ms"] isKindOfClass:[NSNumber class]] ? [req[@"hold_ms"] longLongValue] : 16;
+				tapped = tw && synth_tap_ms(tw, wp, hold);
+			}
+			d[@"tapped"] = @(tapped);
+		}
+	} else {
+		d[@"found"] = @NO;
+		if (w.webviews.count) d[@"has_web"] = @YES;
+	}
+	reply(d);
+}
+
 static void handle(NSDictionary* req, void (^reply)(NSDictionary*)) {
 	NSString* op = req[@"op"];
+	if ([op isEqualToString:@"find_exact"]) { find_exact(req, reply); return; }
 	if ([op isEqualToString:@"tree"]) { tree(req, reply); return; }
 	if ([op isEqualToString:@"info"]) { reply(info()); return; }
 	if ([op isEqualToString:@"probe"]) {
@@ -2102,6 +2263,11 @@ static bool write_all(int fd, const char* p, size_t n) {
 	while (n) {
 		ssize_t w = write(fd, p, n);
 		if (w < 0 && errno == EINTR) continue;
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			struct pollfd pfd = { fd, POLLOUT, 0 };
+			if (poll(&pfd, 1, 5000) <= 0) return false;
+			continue;
+		}
 		if (w <= 0) return false;
 		p += w;
 		n -= w;
@@ -2119,57 +2285,52 @@ static bool peer_gone(int fd) {
 	return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
 }
 
-static void serve(int fd) {
-	NSMutableData* buf = [NSMutableData data];
-	char tmp[4096];
-	for (;;) {
-		ssize_t n = read(fd, tmp, sizeof(tmp));
-		if (n < 0 && errno == EINTR) continue;
-		if (n <= 0) break;
-		[buf appendBytes:tmp length:n];
-		// a request is one JSON line: past 4 MB without a newline the connection is dropped
-		if (buf.length > (4u << 20) && !memchr(buf.bytes, '\n', buf.length)) break;
-		for (;;) {
-			const char* b = buf.bytes;
-			const char* nl = memchr(b, '\n', buf.length);
-			if (!nl) break;
-			NSData* line = [NSData dataWithBytes:b length:nl - b];
-			[buf replaceBytesInRange:NSMakeRange(0, nl - b + 1) withBytes:NULL length:0];
-			@autoreleasepool {
-				NSDictionary* req = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
-				if (![req isKindOfClass:[NSDictionary class]]) req = @{ @"op": @"info" };
-				// this runs outside the @try below: a timeout that is no number ("timeout": []) must not raise here
-				id tv = req[@"timeout"];
-				double timeout = [tv isKindOfClass:[NSNumber class]] ? [tv doubleValue] : 5.0;
-				if (!(timeout >= 0.1)) timeout = 0.1;
-				if (timeout > 600) timeout = 600;
-				__block NSData* answer = nil;
-				dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-				uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-				dispatch_async(dispatch_get_main_queue(), ^{
-					uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-					@try {
-						handle(req, ^(NSDictionary* r) {
-							NSMutableDictionary* m = [r mutableCopy];
-							m[@"wait_ms"] = @((t1 - t0) / 1000000);
-							m[@"ms"] = @((clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1000000);
-							answer = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
-							dispatch_semaphore_signal(sem);
-						});
-					} @catch (NSException* ex) {
-						answer = [NSJSONSerialization dataWithJSONObject:@{ @"error": ex.reason ?: ex.name } options:0 error:nil];
-						dispatch_semaphore_signal(sem);
-					}
+static BOOL handle_one_line(int fd, NSData* line) {
+	@autoreleasepool {
+		NSDictionary* req = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
+		if (![req isKindOfClass:[NSDictionary class]]) req = @{ @"op": @"info" };
+		// this runs outside the @try below: a timeout that is no number ("timeout": []) must not raise here
+		id tv = req[@"timeout"];
+		double timeout = [tv isKindOfClass:[NSNumber class]] ? [tv doubleValue] : 5.0;
+		if (!(timeout >= 0.1)) timeout = 0.1;
+		if (timeout > 600) timeout = 600;
+		__block NSData* answer = nil;
+		dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+		uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+			@try {
+				handle(req, ^(NSDictionary* r) {
+					NSMutableDictionary* m = [r mutableCopy];
+					m[@"wait_ms"] = @((t1 - t0) / 1000000);
+					m[@"ms"] = @((clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1000000);
+					answer = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
+					dispatch_semaphore_signal(sem);
 				});
-				if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0)
-					answer = [NSJSONSerialization dataWithJSONObject:@{ @"error": @"busy: the main thread did not answer in time",
-						@"pid": @(getpid()), @"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"" } options:0 error:nil];
-				if (peer_gone(fd) || !write_all(fd, answer.bytes, answer.length) || !write_all(fd, "\n", 1)) goto out;
+			} @catch (NSException* ex) {
+				answer = [NSJSONSerialization dataWithJSONObject:@{ @"error": ex.reason ?: ex.name } options:0 error:nil];
+				dispatch_semaphore_signal(sem);
 			}
-		}
+		});
+		if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0)
+			answer = [NSJSONSerialization dataWithJSONObject:@{ @"error": @"busy: the main thread did not answer in time",
+				@"pid": @(getpid()), @"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"" } options:0 error:nil];
+		return !peer_gone(fd) && write_all(fd, answer.bytes, answer.length) && write_all(fd, "\n", 1);
 	}
-out:
-	close(fd);
+}
+
+#define MAX_AX_CLIENTS 8
+typedef struct {
+	int fd;
+	uint64_t last_ns;
+	NSMutableData* buf;
+} AxClient;
+
+static void close_ax_client(AxClient* c) {
+	if (c->fd >= 0) close(c->fd);
+	c->fd = -1;
+	c->buf = nil;
+	c->last_ns = 0;
 }
 
 static void* listen_thread(void* arg) {
@@ -2178,30 +2339,95 @@ static void* listen_thread(void* arg) {
 	a.sun_family = AF_UNIX;
 	strlcpy(a.sun_path, g_path, sizeof(a.sun_path));
 	unlink(g_path);
-	if (bind(s, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(s, 4) != 0) {
+	if (bind(s, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(s, 8) != 0) {
 		alog("cannot listen on %s: errno %d", g_path, errno);
 		close(s);
 		return NULL;
 	}
+	int fl = fcntl(s, F_GETFL, 0);
+	if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
 	alog("listening on %s", g_path);
+	// Single-thread poll() loop: keeps persistent host connections alive without spawning a thread per client
+	// (avoiding arm64jit's pthread_exit thunk crash) and without blocking concurrent CLI callers behind an idle peer.
+	AxClient clients[MAX_AX_CLIENTS];
+	for (int i = 0; i < MAX_AX_CLIENTS; i++) { clients[i].fd = -1; clients[i].buf = nil; clients[i].last_ns = 0; }
 	for (;;) {
-		// Darling's accept() needs an address buffer (simhid listen_thread)
-		struct sockaddr_un peer;
-		socklen_t plen = sizeof(peer);
-		int c = accept(s, (struct sockaddr*)&peer, &plen);
-		if (c < 0) {
+		struct pollfd pfds[1 + MAX_AX_CLIENTS];
+		int idx_map[1 + MAX_AX_CLIENTS];
+		nfds_t nf = 0;
+		pfds[nf].fd = s; pfds[nf].events = POLLIN; pfds[nf].revents = 0; idx_map[nf++] = -1;
+		int any_client = 0;
+		for (int i = 0; i < MAX_AX_CLIENTS; i++) {
+			if (clients[i].fd >= 0) {
+				pfds[nf].fd = clients[i].fd; pfds[nf].events = POLLIN; pfds[nf].revents = 0; idx_map[nf++] = i;
+				any_client = 1;
+			}
+		}
+		int pr = poll(pfds, nf, any_client ? 5000 : -1);
+		if (pr < 0) {
 			if (errno == EINTR) continue;
-			usleep(100000);
+			usleep(50000);
 			continue;
 		}
-		// one client at a time on this thread: the host asks each process once per snapshot, and a thread per
-		// connection crashed apps when it exited (arm64jit's pthread_exit thunk, Preferences under the translator)
-		struct timeval tv = { 30, 0 };
-		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-		// a client that hangs up while its answer is written is no reason to die (peer_gone)
-		int one = 1;
-		setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-		@autoreleasepool { serve(c); }
+		uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		if (pr > 0 && (pfds[0].revents & POLLIN)) {
+			for (;;) {
+				// Darling's accept() needs an address buffer (simhid listen_thread)
+				struct sockaddr_un peer;
+				socklen_t plen = sizeof(peer);
+				int c = accept(s, (struct sockaddr*)&peer, &plen);
+				if (c < 0) {
+					if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+					break;
+				}
+				int one = 1;
+				setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+				int cfl = fcntl(c, F_GETFL, 0);
+				if (cfl >= 0) fcntl(c, F_SETFL, cfl | O_NONBLOCK);
+				int slot = -1;
+				for (int i = 0; i < MAX_AX_CLIENTS; i++) if (clients[i].fd < 0) { slot = i; break; }
+				if (slot < 0) {
+					// Evict oldest idle client so a fresh caller is never refused.
+					slot = 0;
+					for (int i = 1; i < MAX_AX_CLIENTS; i++) if (clients[i].last_ns < clients[slot].last_ns) slot = i;
+					close_ax_client(&clients[slot]);
+				}
+				clients[slot].fd = c;
+				clients[slot].buf = [NSMutableData data];
+				clients[slot].last_ns = now;
+			}
+		}
+		for (nfds_t k = 1; k < nf; k++) {
+			int i = idx_map[k];
+			if (clients[i].fd < 0) continue;
+			if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR)) {
+				@autoreleasepool {
+					char tmp[4096];
+					BOOL alive = YES;
+					for (;;) {
+						ssize_t n = read(clients[i].fd, tmp, sizeof(tmp));
+						if (n < 0 && errno == EINTR) continue;
+						if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+						if (n <= 0) { alive = NO; break; }
+						[clients[i].buf appendBytes:tmp length:n];
+						clients[i].last_ns = now;
+						if (clients[i].buf.length > (4u << 20) && !memchr(clients[i].buf.bytes, '\n', clients[i].buf.length)) { alive = NO; break; }
+						for (;;) {
+							const char* b = clients[i].buf.bytes;
+							const char* nl = memchr(b, '\n', clients[i].buf.length);
+							if (!nl) break;
+							NSData* line = [NSData dataWithBytes:b length:nl - b];
+							[clients[i].buf replaceBytesInRange:NSMakeRange(0, nl - b + 1) withBytes:NULL length:0];
+							if (!handle_one_line(clients[i].fd, line)) { alive = NO; break; }
+						}
+						if (!alive) break;
+					}
+					if (!alive) close_ax_client(&clients[i]);
+				}
+			} else if (now - clients[i].last_ns > 60ull * NSEC_PER_SEC) {
+				close_ax_client(&clients[i]);
+			}
+		}
 	}
 	return NULL;
 }

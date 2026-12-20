@@ -91,7 +91,7 @@ fn mobile_runner_exact_tap() -> bool {
 fn mcp_capabilities() -> Value {
     let mut caps = json!({"tools": {}});
     if mobile_runner_exact_tap() {
-        caps["experimental"] = json!({"mobileRunnerExactTap": true});
+        caps["experimental"] = json!({"mobileRunnerExactTap": true, "mobileRunnerWave2": true});
     }
     caps
 }
@@ -216,7 +216,38 @@ fn tools() -> Value {
                 tap["inputSchema"]["properties"]["exact_label"] = json!({
                     "type": "string", "description": "Exact visible label or identifier on iOS. Use after=none without target, role, x or y."
                 });
+                tap["inputSchema"]["properties"]["mode"] = json!({
+                    "type": "string", "enum": ["hid", "in_process"], "description": "Touch delivery mode for exact_label (default hid async; in_process uses simax synth tap)."
+                });
             }
+            if let Some(wf) = v.iter_mut().find(|tool| tool["name"] == "wait_for") {
+                wf["inputSchema"]["properties"]["exact"] = json!({
+                    "type": "boolean", "description": "Wait for exact visible label or identifier via simax find_exact."
+                });
+                wf["inputSchema"]["properties"]["json"] = json!({
+                    "type": "boolean", "description": "Return structured snapshot JSON when exact=true."
+                });
+                wf["inputSchema"]["properties"]["poll_ms"] = json!({
+                    "type": "integer", "description": "Optional poll interval in ms when exact=true."
+                });
+            }
+            v.push(json!({
+                "name": "exact_tap_and_wait",
+                "description": "Tap an exact visible label/id on iOS and wait in-process for a target exact label/id to appear, returning the matched snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "phone": phone,
+                        "tap_label": {"type": "string"},
+                        "wait_label": {"type": "string"},
+                        "hold_ms": {"type": "integer"},
+                        "timeout": {"type": "number"},
+                        "mode": {"type": "string", "enum": ["hid", "in_process"]},
+                        "json": {"type": "boolean"}
+                    },
+                    "required": ["tap_label", "wait_label"]
+                }
+            }));
         }
         v.iter_mut().for_each(mcp_targets::extend_role);
     }
@@ -808,13 +839,18 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
             return Ok(Answer::Text(text, None));
         }
         "tap" | "long_press" => {
-            let hold = if name == "long_press" { a["ms"].as_u64().unwrap_or(800) } else { a["hold_ms"].as_u64().unwrap_or(80) };
+            let hold = if name == "long_press" { a["ms"].as_u64().unwrap_or(800) } else { a["hold_ms"].as_u64().unwrap_or(if mobile_runner_exact_tap() { 16 } else { 80 }) };
             if let Some(label) = a.get("exact_label") {
                 anyhow::ensure!(mobile_runner_exact_tap() && name == "tap" && after == ax::After::None
                     && ["target", "role", "x", "y"].iter().all(|k| a.get(*k).is_none()),
                     "exact_label requires an exclusive tap with after=none");
                 let label = label.as_str().ok_or_else(|| anyhow::anyhow!("expected a string for exact_label"))?;
-                ax::tap_exact(&inst, label, hold)?;
+                let in_process = match a["mode"].as_str() {
+                    Some("in_process") => true,
+                    Some("hid") => false,
+                    _ => std::env::var("X86SIM_TAP_MODE").ok().as_deref() == Some("in_process"),
+                };
+                ax::tap_exact_mode(&inst, label, hold, in_process)?;
                 return Ok(Answer::Text("Tapped exact element".into(), None));
             }
             let target = match (a["target"].as_str(), a["x"].as_f64(), a["y"].as_f64()) {
@@ -862,11 +898,36 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
         }
         "wait_for" => {
             let t = std::time::Duration::from_secs_f64(a["timeout"].as_f64().unwrap_or(20.0).clamp(0.1, 600.0));
+            if a["exact"].as_bool() == Some(true) && mobile_runner_exact_tap() {
+                let target = a["target"].as_str().unwrap_or("");
+                let snap = ax::wait_exact(&inst, target, t, a["poll_ms"].as_u64())?;
+                seen(&inst, &snap);
+                let text = snap.text();
+                let body = if a["json"].as_bool().unwrap_or(false) { Some(serde_json::to_value(&snap)?) } else { None };
+                return Ok(Answer::Text(text, body));
+            }
             let o = ax::wait_for(&inst, a["target"].as_str().unwrap_or(""), a["gone"].as_bool().unwrap_or(false), t)?;
             if let Some(s) = &o.screen {
                 seen(&inst, s);
             }
             return Ok(Answer::Text(o.text(), None));
+        }
+        "exact_tap_and_wait" => {
+            anyhow::ensure!(mobile_runner_exact_tap(), "exact_tap_and_wait requires X86SIM_MOBILE_RUNNER=1");
+            let tap_label = a["tap_label"].as_str().ok_or_else(|| anyhow::anyhow!("tap_label required"))?;
+            let wait_label = a["wait_label"].as_str().ok_or_else(|| anyhow::anyhow!("wait_label required"))?;
+            let hold = a["hold_ms"].as_u64().unwrap_or(16);
+            let t = std::time::Duration::from_secs_f64(a["timeout"].as_f64().unwrap_or(20.0).clamp(0.1, 600.0));
+            let in_process = match a["mode"].as_str() {
+                Some("in_process") => true,
+                Some("hid") => false,
+                _ => std::env::var("X86SIM_TAP_MODE").ok().as_deref() == Some("in_process"),
+            };
+            let snap = ax::tap_exact_and_wait(&inst, tap_label, hold, in_process, wait_label, t)?;
+            seen(&inst, &snap);
+            let text = snap.text();
+            let body = if a["json"].as_bool().unwrap_or(false) { Some(serde_json::to_value(&snap)?) } else { None };
+            return Ok(Answer::Text(text, body));
         }
         "sim_keyboard" => return Ok(ax_answer(&inst, ax::keyboard(&inst, a["keyboard"].as_str().unwrap_or("status"), a["action"].as_str().unwrap_or("toggle"), after)?)),
         "press" => return Ok(ax_answer(&inst, ax::press(&inst, a["button"].as_str().unwrap_or("home"), a["ms"].as_u64().unwrap_or(100), after)?)),

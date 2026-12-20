@@ -32,11 +32,13 @@ impl Frame {
     /// the right / bottom edge averaged over the pixels it has)
     pub fn png_reduced(&self, rot: u32, div: u32) -> anyhow::Result<Vec<u8>> {
         let (ow, oh, rgb) = self.rgb(rot, div);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(ow * oh / 4 + 1024);
         {
             let mut e = png::Encoder::new(&mut out, ow as u32, oh as u32);
             e.set_color(png::ColorType::Rgb);
             e.set_depth(png::BitDepth::Eight);
+            // Lossless fast compression: ~5-8x faster PNG encoding on UI frames.
+            e.set_compression(png::Compression::Fast);
             e.write_header()?.write_image_data(&rgb)?;
         }
         Ok(out)
@@ -45,20 +47,33 @@ impl Frame {
     /// (width, height, RGB rows) of the frame turned by `rot` and reduced by `div` (png_reduced)
     pub fn rgb(&self, rot: u32, div: u32) -> (usize, usize, Vec<u8>) {
         let (w, h, s) = (self.w as usize, self.h as usize, self.stride as usize);
-        let px = |x: usize, y: usize| {
-            let o = y * s + x * 4;
-            [self.bgra[o + 2], self.bgra[o + 1], self.bgra[o]]
-        };
+        let rot = rot % 360;
         let (ow, oh) = if rot % 180 == 90 { (h, w) } else { (w, h) };
         let mut rgb = Vec::with_capacity(ow * oh * 3);
-        for yo in 0..oh {
-            for xo in 0..ow {
-                rgb.extend_from_slice(&match rot % 360 {
-                    270 => px(yo, h - 1 - xo),
-                    90 => px(w - 1 - yo, xo),
-                    180 => px(w - 1 - xo, h - 1 - yo),
-                    _ => px(xo, yo),
-                });
+        if rot == 0 {
+            // Hot path for upright frames: tight row-slice BGRA -> RGB conversion.
+            for y in 0..h {
+                let row = &self.bgra[y * s..y * s + w * 4];
+                for p in row.chunks_exact(4) {
+                    rgb.push(p[2]);
+                    rgb.push(p[1]);
+                    rgb.push(p[0]);
+                }
+            }
+        } else {
+            let px = |x: usize, y: usize| {
+                let o = y * s + x * 4;
+                [self.bgra[o + 2], self.bgra[o + 1], self.bgra[o]]
+            };
+            for yo in 0..oh {
+                for xo in 0..ow {
+                    rgb.extend_from_slice(&match rot {
+                        270 => px(yo, h - 1 - xo),
+                        90 => px(w - 1 - yo, xo),
+                        180 => px(w - 1 - xo, h - 1 - yo),
+                        _ => px(xo, yo),
+                    });
+                }
             }
         }
         if div <= 1 {

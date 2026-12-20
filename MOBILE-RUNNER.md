@@ -77,8 +77,9 @@ translator default is runtime-only (preserves the shared AOT image):
    - On `sim_pause`, drops clean file cache (`swappiness=0`) and (when zram swap is active)
      adaptively compresses cold anonymous pages (`X86SIM_PAUSE_RECLAIM_PCT`, default 55%) into zram;
      when every active phone scope is paused, also reclaims cold pages from shared `x86sim-mtlvk*.scope` helpers.
-6. **Single-tree exact tap & instant MCP `phones_list`** (`ax.rs`, `instance.rs`, `bin/mcp_parts/mod.rs`):
-   - Advertises `experimental.mobileRunnerExactTap` and adds `exact_label` on MCP `tap` for
-     one-shot visible exact taps without cached refs, scrolling, OCR, or retries.
-   - Adds `sample_cpu: false` on MCP `phones_list` / `sim_status` (`~2 ms` vs `1,046 ms` CPU-sampling poll),
+6. **Single-tree exact tap, Wave 2 fast `simax`/`indigohid` paths & instant MCP `phones_list`** (`host/indigohid/indigohid.c`, `host/simax/simax.m`, `hid.rs`, `ax.rs`, `ring.rs`, `instance.rs`, `bin/mcp_parts/mod.rs`):
+   - Rewrote `indigohid` and `simax` listeners into single-thread `poll()` loops (zero per-request thread / Dynarmic `GuestThread` 9 MiB mmap churn; supports persistent host Unix sockets without blocking concurrent callers).
+   - Added async `touchtap <x> <y> [hold_ms]` in `indigohid` (schedules touch-up in `poll()` after 16 ms without blocking the host) and short-circuiting `{"op":"find_exact","label":"..."}` (plus optional in-process `"tap": true` via `X86SIM_TAP_MODE=in_process` or `mode="in_process"`) in `simax`, skipping `animating_layer()`, `FBProcessManager`, OCR, and full tree serialization.
+   - Advertises `experimental.mobileRunnerExactTap` and `experimental.mobileRunnerWave2`, adds `exact: true` / `json: true` on `wait_for` (`ax::wait_exact`), adds compound `exact_tap_and_wait`, reuses persistent `simhid.sock` and `simax-*.sock` connections, and switches `ring.rs` PNG encoding to lossless `Compression::Fast` + `FilterType::Sub` with a fast `rot == 0` BGRA→RGB row path.
+   - Adds `sample_cpu: false` on MCP `phones_list` / `sim_status` (`~10 ms` vs `1,010 ms` CPU-sampling poll),
      caches `Instance` lookups by `var/` + `sim.env` mtime, and skips reading `ax-refs.json` on non-diff snapshots.

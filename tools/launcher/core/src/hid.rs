@@ -122,20 +122,47 @@ impl Hid {
         Hid { path: path.to_path_buf(), sock: None, display: None, main_rot: 0 }
     }
 
-    pub fn send(&mut self, line: &str) {
+    /// Send one command line, returning Err if the socket is unavailable.
+    pub fn try_send(&mut self, line: &str) -> std::io::Result<()> {
         static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *DEBUG.get_or_init(|| std::env::var_os("X86SIM_HID_DEBUG").is_some()) {
             eprintln!("hid {}: {line}", self.path.display());
         }
+        let mut last_err = None;
         for _ in 0..2 {
-            if self.connect().is_err() {
-                return;
+            if let Err(e) = self.connect() {
+                last_err = Some(e);
+                return Err(last_err.unwrap());
             }
-            if self.sock.as_mut().unwrap().write_all(format!("{line}\n").as_bytes()).is_ok() {
-                return;
+            match self.sock.as_mut().unwrap().write_all(format!("{line}\n").as_bytes()) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.sock = None;
+                    last_err = Some(e);
+                }
             }
-            self.sock = None;
         }
+        Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "hid write failed")))
+    }
+
+    pub fn send(&mut self, line: &str) {
+        let _ = self.try_send(line);
+    }
+
+    /// Reuse a process-wide persistent `Hid` connection per socket path to avoid per-tap connect/accept churn.
+    pub fn with_persistent<R>(path: &Path, display: Option<(u32, u32)>, main_rot: u32, f: impl FnOnce(&mut Hid) -> R) -> R {
+        use std::collections::HashMap;
+        use std::sync::{LazyLock, Mutex};
+        static POOL: LazyLock<Mutex<HashMap<PathBuf, Hid>>> = LazyLock::new(Default::default);
+        let key = path.to_path_buf();
+        let mut h = POOL.lock().unwrap_or_else(|e| e.into_inner()).remove(&key).unwrap_or_else(|| Hid::new(path));
+        h.display = display;
+        h.main_rot = main_rot;
+        let out = f(&mut h);
+        if h.sock.is_some() {
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).insert(key, h);
+        }
+        out
     }
 
     /// Connects now (send connects on demand and drops a line it cannot deliver): for a caller that reports a phone
@@ -235,6 +262,18 @@ impl Hid {
             Some((id, rot)) => (format!("@{id} "), rot),
             None => (String::new(), self.main_rot),
         }
+    }
+
+    /// Single-line async tap (`indigohid` sends touch down immediately and schedules touch up after `hold_ms`).
+    pub fn touchtap(&mut self, x: f32, y: f32, hold_ms: u64, edge: Option<&str>) -> std::io::Result<()> {
+        let (pre, rot) = self.target();
+        let (x, y) = unrotate(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), rot);
+        let hold_ms = hold_ms.clamp(1, 500);
+        let line = match edge.map(|e| unrotate_edge(e, rot)) {
+            Some(e) => format!("{pre}touchtap {x:.5} {y:.5} {hold_ms} {e}"),
+            None => format!("{pre}touchtap {x:.5} {y:.5} {hold_ms}"),
+        };
+        self.try_send(&line)
     }
 
     /// x, y normalized 0..1; screen (w, h) in device pixels for the edge rule

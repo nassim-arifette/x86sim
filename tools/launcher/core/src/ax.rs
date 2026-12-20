@@ -507,8 +507,46 @@ pub(crate) fn endpoints(inst: &Instance) -> Vec<Endpoint> {
 }
 
 fn forget(sock: &Path) {
+    ax_pool_drop(sock);
     let _ = std::fs::remove_file(sock);
     let _ = std::fs::remove_file(sock.with_extension("fg"));
+}
+
+static AX_POOL: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, BufReader<UnixStream>>>> = std::sync::LazyLock::new(Default::default);
+
+fn ax_pool_drop(sock: &Path) {
+    AX_POOL.lock().unwrap_or_else(|e| e.into_inner()).remove(sock);
+}
+
+fn stream_stale(s: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: valid fd borrowed from UnixStream for a non-blocking 0ms readiness check.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc != 0
+}
+
+fn ax_pool_take(sock: &Path) -> Option<BufReader<UnixStream>> {
+    let reader = AX_POOL.lock().unwrap_or_else(|e| e.into_inner()).remove(sock)?;
+    if !reader.buffer().is_empty() || stream_stale(reader.get_ref()) {
+        return None;
+    }
+    Some(reader)
+}
+
+fn ax_pool_put(sock: &Path, reader: BufReader<UnixStream>) {
+    if !reader.buffer().is_empty() {
+        return;
+    }
+    let mut map = AX_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 32 {
+        map.clear();
+    }
+    map.insert(sock.to_path_buf(), reader);
+}
+
+fn ask_idempotent(req: &Value) -> bool {
+    matches!(req["op"].as_str(), Some("info" | "tree" | "probe")) || (req["op"] == "find_exact" && req["tap"] != true)
 }
 
 /// connect() that never blocks: a suspended process never accepts, and once its backlog is full a blocking connect
@@ -541,26 +579,58 @@ pub(crate) fn connect_nb(sock: &Path) -> std::io::Result<UnixStream> {
 
 /// One request to one process; Ok(None): the process is gone (its socket removed)
 pub(crate) fn ask(sock: &Path, req: &Value, timeout: Duration) -> Result<Option<Value>> {
-    let mut s = match connect_nb(sock) {
-        Ok(s) => s,
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
-            forget(sock);
-            return Ok(None);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    s.set_read_timeout(Some(timeout))?;
-    s.set_write_timeout(Some(Duration::from_secs(1)))?;
     let mut r = req.clone();
     // the guest answers "busy" a little before we give up
     r["timeout"] = json!((timeout.as_secs_f64() - 0.3).max(0.2));
-    s.write_all(format!("{r}\n").as_bytes())?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line).context("no answer")?;
-    if line.is_empty() {
-        return Ok(None);
+    let wire = format!("{r}\n");
+    let retry_ok = ask_idempotent(req);
+
+    for attempt in 0..2 {
+        let reused = attempt == 0;
+        let mut reader = match if reused { ax_pool_take(sock) } else { None } {
+            Some(rd) => rd,
+            None => match connect_nb(sock) {
+                Ok(s) => BufReader::new(s),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
+                    forget(sock);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
+            },
+        };
+        let used_pool = reused && attempt == 0;
+        if reader.get_ref().set_read_timeout(Some(timeout)).is_err() || reader.get_ref().set_write_timeout(Some(Duration::from_secs(1))).is_err() {
+            if used_pool {
+                continue;
+            }
+            bail!("setting simax socket timeout failed");
+        }
+        if let Err(e) = reader.get_mut().write_all(wire.as_bytes()) {
+            if used_pool && matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof) {
+                continue;
+            }
+            return Err(e.into());
+        }
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                if used_pool && retry_ok {
+                    continue;
+                }
+                return Ok(None);
+            }
+            Ok(_) => {
+                let parsed: Value = serde_json::from_str(&line)?;
+                ax_pool_put(sock, reader);
+                return Ok(Some(parsed));
+            }
+            Err(e) if used_pool && retry_ok && matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof) => {
+                continue;
+            }
+            Err(e) => return Err(e).context("no answer"),
+        }
     }
-    Ok(Some(serde_json::from_str(&line)?))
+    Ok(None)
 }
 
 /// The same request to every process on screen, in parallel.
@@ -1807,22 +1877,40 @@ fn still(inst: &Instance, drew: bool, idle: Duration, first: Duration, quiet: Du
     }
 }
 
+fn use_async_hid_tap() -> bool {
+    std::env::var("X86SIM_MOBILE_RUNNER").is_ok_and(|v| v == "1") && std::env::var("X86SIM_ASYNC_TAP").ok().as_deref() != Some("0")
+}
+
+fn hid_target(inst: &Instance, sp: Space) -> (Option<(u32, u32)>, u32) {
+    match panel(inst).0 {
+        Some((id, native)) => (Some((id, (native + sp.rot) % 360)), 0),
+        None => (None, sp.rot % 360),
+    }
+}
+
 /// A touch at a point (screen points of `sp`), held `hold_ms` (80: a tap; 600+: a long press)
 pub fn touch_at(inst: &Instance, sp: Space, x: f64, y: f64, hold_ms: u64) {
     let (nx, ny) = sp.norm(x, y);
-    let mut h = hid_for(inst, sp);
-    h.touch("down", nx, ny, None);
-    if hold_ms > 200 {
-        // a still finger keeps reporting (a digitizer does at its scan rate)
-        let end = Instant::now() + Duration::from_millis(hold_ms);
-        while Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
-            h.touch("move", nx, ny, None);
+    let (display, main_rot) = hid_target(inst, sp);
+    if hold_ms <= 200 && use_async_hid_tap() {
+        if Hid::with_persistent(&inst.sock, display, main_rot, |h| h.touchtap(nx, ny, hold_ms, None)).is_ok() {
+            return;
         }
-    } else {
-        std::thread::sleep(Duration::from_millis(hold_ms));
     }
-    h.touch("up", nx, ny, None);
+    Hid::with_persistent(&inst.sock, display, main_rot, |h| {
+        h.touch("down", nx, ny, None);
+        if hold_ms > 200 {
+            // a still finger keeps reporting (a digitizer does at its scan rate)
+            let end = Instant::now() + Duration::from_millis(hold_ms);
+            while Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+                h.touch("move", nx, ny, None);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(hold_ms));
+        }
+        h.touch("up", nx, ny, None);
+    });
 }
 
 /// A drag from (x1, y1) to (x2, y2) in points over `ms`; `hold_ms` still at the end (no fling: a precise scroll)
@@ -2114,10 +2202,125 @@ fn exact_tap_match(e: &El, label: &str) -> bool {
         || (e.label.as_deref() == Some(label) && !role.contains("secure") && !role.contains("password"))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ExactHit {
+    space: Space,
+    x: f64,
+    y: f64,
+    tapped: bool,
+}
+
+fn parse_find_exact_hit(geo: &Geometry, mut v: Value) -> Option<ExactHit> {
+    if v["found"] != true {
+        return None;
+    }
+    if let Some(z) = geo.zoom(&v) {
+        if let Some(el) = v.get_mut("element") {
+            z.json_rect(&mut el["frame"]);
+            if let Some([x, y]) = el["hit"].as_array().filter(|a| a.len() == 2).map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)]) {
+                el["hit"] = json!(z.point(x, y));
+            }
+        }
+    }
+    let el = &v["element"];
+    let win_idx = el["win"].as_u64().unwrap_or(0) as usize;
+    let sp = v["windows"]
+        .as_array()
+        .and_then(|ws| ws.get(win_idx))
+        .and_then(|w| geo.space(w))
+        .or_else(|| geo.space(&v))
+        .unwrap_or(Space { size: geo.panel, rot: 0 });
+    let frame = rect4(&el["frame"]);
+    let hit = el["hit"].as_array().filter(|a| a.len() == 2).map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)]);
+    let tmp = El { frame, hit, ..Default::default() };
+    let (x, y) = tmp.tap_point(sp.size);
+    Some(ExactHit { space: sp, x, y, tapped: v["tapped"] == true })
+}
+
+enum FastExactOutcome {
+    Hit(ExactHit),
+    NotFound,
+    Fallback,
+}
+
+/// Query foreground processes (apps first, SpringBoard last) using simax's short-circuiting `find_exact` op.
+fn query_find_exact(inst: &Instance, label: &str, in_process_tap: bool, hold_ms: u64) -> FastExactOutcome {
+    let mut eps: Vec<Endpoint> = endpoints(inst).into_iter().filter(|e| e.fg).collect();
+    if eps.is_empty() {
+        return FastExactOutcome::Fallback;
+    }
+    // Foreground non-shell apps first so an app button hit never wakes SpringBoard or InputUI.
+    eps.sort_by_key(|e| {
+        let b = fg_bundle(&e.sock);
+        if b == SPRINGBOARD {
+            2
+        } else if SHELLS.contains(&b.as_str()) {
+            1
+        } else {
+            0
+        }
+    });
+    let geo = Geometry::of(inst);
+    let req = json!({
+        "op": "find_exact",
+        "label": label,
+        "tap": in_process_tap,
+        "hold_ms": hold_ms
+    });
+    let mut need_fallback = false;
+    for ep in eps {
+        match ask(&ep.sock, &req, Duration::from_millis(1200)) {
+            Ok(Some(v)) => {
+                if v["error"].as_str().is_some_and(|e| e.contains("unknown op")) {
+                    need_fallback = true;
+                    continue;
+                }
+                if let Some(hit) = parse_find_exact_hit(&geo, v.clone()) {
+                    return FastExactOutcome::Hit(hit);
+                }
+                if v["has_web"] == true {
+                    need_fallback = true;
+                }
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
+    if need_fallback {
+        FastExactOutcome::Fallback
+    } else {
+        FastExactOutcome::NotFound
+    }
+}
+
 /// Resolve and touch once on the same live iOS tree. No cached refs, scrolling, OCR or retries.
+/// Uses simax's fast `find_exact` + async `indigohid` `touchtap` by default (or `in_process` synth tap when requested).
 pub fn tap_exact(inst: &Instance, label: &str, hold_ms: u64) -> Result<()> {
+    let in_process = std::env::var("X86SIM_TAP_MODE").ok().as_deref() == Some("in_process");
+    tap_exact_mode(inst, label, hold_ms, in_process)
+}
+
+pub fn tap_exact_mode(inst: &Instance, label: &str, hold_ms: u64, in_process: bool) -> Result<()> {
     anyhow::ensure!(inst.platform == "ios" && !label.trim().is_empty(), "expected an iOS device and non-empty label");
     anyhow::ensure!((1..500).contains(&hold_ms), "tap duration must be in 1..499 ms");
+    match query_find_exact(inst, label, in_process, hold_ms) {
+        FastExactOutcome::Hit(hit) => {
+            if in_process && hit.tapped {
+                return Ok(());
+            }
+            let (nx, ny) = hit.space.norm(hit.x, hit.y);
+            let (display, main_rot) = hid_target(inst, hit.space);
+            if use_async_hid_tap() {
+                Hid::with_persistent(&inst.sock, display, main_rot, |h| h.touchtap(nx, ny, hold_ms, None))
+                    .context("touch input is unavailable")?;
+                return Ok(());
+            }
+            anyhow::ensure!(simhid_up(inst), "touch input is unavailable");
+            touch_at(inst, hit.space, hit.x, hit.y, hold_ms);
+            return Ok(());
+        }
+        FastExactOutcome::NotFound => bail!("no visible x86Sim element with that exact label or id"),
+        FastExactOutcome::Fallback => {}
+    }
     let snap = snapshot(inst, SnapOpts::default())?;
     let e = snap.elements.iter().find(|e| exact_tap_match(e, label)).context("no visible x86Sim element with that exact label or id")?;
     anyhow::ensure!(!e.r.is_empty() && e.r.len() <= 128 && !e.r.contains(char::is_control), "invalid x86Sim reference");
@@ -2126,6 +2329,40 @@ pub fn tap_exact(inst: &Instance, label: &str, hold_ms: u64) -> Result<()> {
     anyhow::ensure!(simhid_up(inst), "touch input is unavailable");
     touch_at(inst, sp, x, y, hold_ms);
     Ok(())
+}
+
+/// Wait in-process until an exact visible label or identifier appears, polling simax `find_exact`
+/// without full tree serialization or cross-process IPC churn, then return one fresh snapshot.
+pub fn wait_exact(inst: &Instance, label: &str, timeout: Duration, poll_ms: Option<u64>) -> Result<Snapshot> {
+    anyhow::ensure!(inst.platform == "ios" && !label.trim().is_empty(), "expected an iOS device and non-empty label");
+    let deadline = Instant::now() + timeout;
+    let mut interval = Duration::from_millis(poll_ms.unwrap_or(25).clamp(10, 1000));
+    loop {
+        match query_find_exact(inst, label, false, 16) {
+            FastExactOutcome::Hit(_) => return snapshot(inst, SnapOpts::default()),
+            FastExactOutcome::Fallback => {
+                let snap = snapshot(inst, SnapOpts::default())?;
+                if snap.elements.iter().any(|e| exact_tap_match(e, label)) {
+                    return Ok(snap);
+                }
+            }
+            FastExactOutcome::NotFound => {}
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            bail!("timed out waiting for exact element {label:?}");
+        }
+        std::thread::sleep(rem.min(interval));
+        if poll_ms.is_none() {
+            interval = (interval * 2).min(Duration::from_millis(120));
+        }
+    }
+}
+
+/// Compound exact tap + exact wait in one local roundtrip.
+pub fn tap_exact_and_wait(inst: &Instance, tap_label: &str, hold_ms: u64, in_process: bool, wait_label: &str, timeout: Duration) -> Result<Snapshot> {
+    tap_exact_mode(inst, tap_label, hold_ms, in_process)?;
+    wait_exact(inst, wait_label, timeout, None)
 }
 
 /// Tap an element (ref, id:, text) or a point ("x y"). On an Apple TV (no touchscreen: the Siri Remote moves a focus)
@@ -3955,5 +4192,23 @@ mod tests {
         assert_eq!(type_steps("", false, true), vec![Return]);
         assert_eq!(type_steps("", false, false), vec![Text { text: "", clear: false }]);
         assert_eq!(type_steps("a\n\nb", false, false), vec![Text { text: "a", clear: false }, Return, Return, Text { text: "b", clear: false }]);
+    }
+
+    #[test]
+    fn parse_find_exact_hit_applies_window_space_and_zoom() {
+        let geo = Geometry { fb: (786.0, 1704.0), panel: (393.0, 852.0), native: 0, display: None };
+        let resp = json!({
+            "found": true,
+            "tapped": false,
+            "screen": [393.0, 852.0, 2.0],
+            "windows": [{"screen": [393.0, 852.0], "orient": 1}],
+            "element": {"win": 0, "frame": [100.0, 200.0, 80.0, 40.0], "hit": [140.0, 220.0]}
+        });
+        let hit = parse_find_exact_hit(&geo, resp).expect("hit");
+        assert_eq!(hit.x, 140.0);
+        assert_eq!(hit.y, 220.0);
+        assert_eq!(hit.space, Space { size: (393.0, 852.0), rot: 0 });
+        assert!(!hit.tapped);
+        assert_eq!(parse_find_exact_hit(&geo, json!({"found": false})), None);
     }
 }

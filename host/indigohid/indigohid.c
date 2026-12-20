@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <poll.h>
 #include <dlfcn.h>
 #include <time.h>
 #include <math.h>
@@ -756,6 +757,21 @@ static void* wheel_thread(void* arg) {
 
 typedef struct { int fd; } Client;
 
+typedef struct {
+	int active;
+	struct screen* scr;
+	double x, y;
+	int edge;
+	uint64_t due_ns;
+} PendingTap;
+static PendingTap g_pending_tap;
+
+static void flush_pending_tap_locked(void) {
+	if (!g_pending_tap.active) return;
+	g_pending_tap.active = 0;
+	send_touch(g_pending_tap.scr ? g_pending_tap.scr : &screens[0], "up", g_pending_tap.x, g_pending_tap.y, g_pending_tap.edge);
+}
+
 static void handle_line(char* line, Client* cl) {
 	char a[32] = "", b[32] = "";
 	double x = 0, y = 0, x2 = 0, y2 = 0;
@@ -811,11 +827,35 @@ static void handle_line(char* line, Client* cl) {
 		}
 		return;
 	}
-	if (sscanf(line, "touch2 %15s %lf %lf %lf %lf", a, &x, &y, &x2, &y2) == 5) { send_touch2(s, a, x, y, x2, y2); return; }
+	if (!strncmp(line, "touchtap ", 9)) {
+		double tx = 0, ty = 0; int hold_ms = 16; char eb[16] = "";
+		if (platform == P_TV) { slog("no touchscreen on this device: %s", line); return; }
+		int matched = sscanf(line, "touchtap %lf %lf %d %15s", &tx, &ty, &hold_ms, eb);
+		if (matched >= 2) {
+			if (hold_ms < 1) hold_ms = 1;
+			if (hold_ms > 500) hold_ms = 500;
+			static const char* edges[5] = { "none", "top", "left", "bottom", "right" };
+			int edge = 0;
+			for (int i = 1; i < 5; i++) if (!strcmp(eb, edges[i])) edge = i;
+			if (wh.mode == WM_FINGER) wheel_lift();
+			flush_pending_tap_locked();
+			note_input();
+			send_touch(s, "down", tx, ty, edge);
+			g_pending_tap.active = 1;
+			g_pending_tap.scr = s;
+			g_pending_tap.x = tx;
+			g_pending_tap.y = ty;
+			g_pending_tap.edge = edge;
+			g_pending_tap.due_ns = now_ns() + (uint64_t)hold_ms * 1000000ull;
+		}
+		return;
+	}
+	if (sscanf(line, "touch2 %15s %lf %lf %lf %lf", a, &x, &y, &x2, &y2) == 5) { flush_pending_tap_locked(); send_touch2(s, a, x, y, x2, y2); return; }
 	if (sscanf(line, "touch %15s %lf %lf %15s", a, &x, &y, b) >= 3) {
 		static const char* edges[5] = { "none", "top", "left", "bottom", "right" };
 		int edge = 0;
 		for (int i = 1; i < 5; i++) if (!strcmp(b, edges[i])) edge = i;
+		flush_pending_tap_locked();
 		send_touch(s, a, x, y, edge);
 		return;
 	}
@@ -966,44 +1006,54 @@ static void handle_line(char* line, Client* cl) {
 	if (*line) slog("unknown command: %s", line);
 }
 
-static void* client_thread(void* arg) {
-	int fd = (int)(intptr_t)arg;
-	Client cl = { fd };
+#define MAX_HID_CLIENTS 32
+typedef struct {
+	int fd;
+	size_t n;
 	char buf[4096];
-	size_t n = 0;
+} HidSlot;
+
+static void dispatch_client_line(char* start, int fd) {
+	if (!strcmp(start, "ping")) {
+		// readiness probe (the boot watch, phones_list, the pool): answered at once, outside cmd_mu, with
+		// whether SimulatorHID has registered its port (no port: every touch waits, then is dropped)
+		pthread_mutex_lock(&port_mu);
+		int hid = hid_port != MACH_PORT_NULL && now_ns() >= touch_ok_ns;   // and past the touch settle
+		pthread_mutex_unlock(&port_mu);
+		char reply[32];
+		int len = snprintf(reply, sizeof reply, "pong hid=%d\n", hid);
+		if (write(fd, reply, (size_t)len) != len) slog("ping: reply not written: errno %d", errno);
+		return;
+	}
+	Client cl = { fd };
+	pthread_mutex_lock(&cmd_mu);
+	handle_line(start, &cl);
+	pthread_mutex_unlock(&cmd_mu);
+}
+
+static int drain_client(HidSlot* sl) {
 	for (;;) {
-		ssize_t r = read(fd, buf + n, sizeof(buf) - 1 - n);
-		if (r <= 0) break;
-		n += (size_t)r;
-		buf[n] = 0;
-		char* start = buf;
+		ssize_t r = read(sl->fd, sl->buf + sl->n, sizeof(sl->buf) - 1 - sl->n);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+			return 0;
+		}
+		if (r == 0) return 0;
+		sl->n += (size_t)r;
+		sl->buf[sl->n] = 0;
+		char* start = sl->buf;
 		char* nl;
 		while ((nl = strchr(start, '\n'))) {
 			*nl = 0;
 			if (nl > start && nl[-1] == '\r') nl[-1] = 0;
-			if (!strcmp(start, "ping")) {
-				// readiness probe (the boot watch, phones_list, the pool): answered at once, outside cmd_mu, with
-				// whether SimulatorHID has registered its port (no port: every touch waits, then is dropped)
-				pthread_mutex_lock(&port_mu);
-				int hid = hid_port != MACH_PORT_NULL && now_ns() >= touch_ok_ns;   // and past the touch settle
-				pthread_mutex_unlock(&port_mu);
-				char reply[32];
-				int len = snprintf(reply, sizeof reply, "pong hid=%d\n", hid);
-				if (write(fd, reply, (size_t)len) != len) slog("ping: reply not written: errno %d", errno);
-				start = nl + 1;
-				continue;
-			}
-			pthread_mutex_lock(&cmd_mu);
-			handle_line(start, &cl);
-			pthread_mutex_unlock(&cmd_mu);
+			dispatch_client_line(start, sl->fd);
 			start = nl + 1;
 		}
-		n = strlen(start);
-		memmove(buf, start, n);
-		if (n >= sizeof(buf) - 1) n = 0;
+		sl->n = strlen(start);
+		memmove(sl->buf, start, sl->n);
+		if (sl->n >= sizeof(sl->buf) - 1) sl->n = 0;
 	}
-	close(fd);
-	return NULL;
 }
 
 // ---- simhid.sock
@@ -1108,13 +1158,82 @@ int main(void) {
 	pthread_create(&t, NULL, reg_thread, (void*)(uintptr_t)rp);
 	int s = listen_socket();
 	if (s < 0) { pause(); return 1; }
+	int fl = fcntl(s, F_GETFL, 0);
+	if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+	HidSlot slots[MAX_HID_CLIENTS];
+	for (int i = 0; i < MAX_HID_CLIENTS; i++) slots[i].fd = -1;
 	for (;;) {
-		// x86Sim: Darling's accept() crashes with a NULL address
-		struct sockaddr_un peer; socklen_t plen = sizeof(peer);
-		int c = accept(s, (struct sockaddr*)&peer, &plen);
-		if (c < 0) { if (errno == EINTR) continue; slog("accept: errno %d", errno); usleep(100000); continue; }
-		pthread_t ct;
-		pthread_create(&ct, NULL, client_thread, (void*)(intptr_t)c);
-		pthread_detach(ct);
+		int timeout_ms = -1;
+		pthread_mutex_lock(&cmd_mu);
+		if (g_pending_tap.active) {
+			uint64_t now = now_ns();
+			if (now >= g_pending_tap.due_ns) {
+				flush_pending_tap_locked();
+			} else {
+				uint64_t rem_ms = (g_pending_tap.due_ns - now + 999999ull) / 1000000ull;
+				timeout_ms = rem_ms < 1 ? 1 : (rem_ms > 500 ? 500 : (int)rem_ms);
+			}
+		}
+		pthread_mutex_unlock(&cmd_mu);
+
+		struct pollfd pfds[1 + MAX_HID_CLIENTS];
+		int idx_map[1 + MAX_HID_CLIENTS];
+		nfds_t nf = 0;
+		pfds[nf].fd = s;
+		pfds[nf].events = POLLIN;
+		pfds[nf].revents = 0;
+		idx_map[nf++] = -1;
+		for (int i = 0; i < MAX_HID_CLIENTS; i++) {
+			if (slots[i].fd >= 0) {
+				pfds[nf].fd = slots[i].fd;
+				pfds[nf].events = POLLIN;
+				pfds[nf].revents = 0;
+				idx_map[nf++] = i;
+			}
+		}
+		int pr = poll(pfds, nf, timeout_ms);
+		if (pr < 0) {
+			if (errno == EINTR) continue;
+			slog("poll: errno %d", errno);
+			usleep(50000);
+			continue;
+		}
+		if (pr > 0) {
+			if (pfds[0].revents & POLLIN) {
+				for (;;) {
+					// x86Sim: Darling's accept() crashes with a NULL address
+					struct sockaddr_un peer; socklen_t plen = sizeof(peer);
+					int c = accept(s, (struct sockaddr*)&peer, &plen);
+					if (c < 0) {
+						if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+						slog("accept: errno %d", errno);
+						break;
+					}
+					int one = 1;
+					setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+					int cfl = fcntl(c, F_GETFL, 0);
+					if (cfl >= 0) fcntl(c, F_SETFL, cfl | O_NONBLOCK);
+					int placed = 0;
+					for (int i = 0; i < MAX_HID_CLIENTS; i++) {
+						if (slots[i].fd < 0) {
+							slots[i].fd = c;
+							slots[i].n = 0;
+							placed = 1;
+							break;
+						}
+					}
+					if (!placed) close(c);
+				}
+			}
+			for (nfds_t k = 1; k < nf; k++) {
+				if (!(pfds[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+				int i = idx_map[k];
+				if (!drain_client(&slots[i])) {
+					close(slots[i].fd);
+					slots[i].fd = -1;
+					slots[i].n = 0;
+				}
+			}
+		}
 	}
 }
