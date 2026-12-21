@@ -117,8 +117,8 @@
   "presets": {
     "full": {},
     "lean": {"wallpaper": false, "spotlight": false, "siri": false, "widgets": false, "homekit": false, "gamecenter": false, "marketplace": false,
-             "safari": false, "assets": false},
+             "safari": false, "assets": false, "wallet": false},
     "minimal": {"wallpaper": false, "spotlight": false, "siri": false, "widgets": false, "homekit": false, "gamecenter": false, "marketplace": false,
-                "safari": false, "assets": false, "maps": false, "photos": false, "files": false, "location": false}
+                "safari": false, "assets": false, "wallet": false, "maps": false, "photos": false, "files": false, "location": false}
   }
 }

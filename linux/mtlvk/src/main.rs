@@ -110,14 +110,21 @@ fn fetch_form(c: &metal2vulkan_runtime::floor::Capabilities) -> &'static str {
 /// spare descriptor pools released). The new runtime records into at most 64 idle pools and keeps one descriptor set
 /// for every pipeline; after a boot and nine apps NVIDIA's command memory (memstat nvctl-small) stayed at 21 MB, where
 /// the old runtime's spares grew it to 126 MB.
-fn start_trim(device: Device) {
+fn start_trim(device: Device, is_dozen: bool) {
     let every = std::env::var("MTLVK_TRIM_EVERY").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
     if every <= 0.0 {
         return;
     }
     let log = std::env::var_os("MTLVK_MEMSTATS").is_some();
     let file_trim_mb = std::env::var("MTLVK_FILETRIM").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(8);
-    let pipeline_idle = std::env::var("MTLVK_PIPELINE_IDLE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(300.0);
+    // Intel Xe3 D3D12 UMD (libigd12um64xe3.so behind WSL2 Dozen) can segfault on vkDestroyPipeline
+    // when idle compiled pipelines are evicted while the device stays live; keep pipelines resident on Dozen
+    // unless MTLVK_FORCE_PIPELINE_IDLE=1 is explicitly set.
+    let pipeline_idle = if is_dozen && std::env::var("MTLVK_FORCE_PIPELINE_IDLE").as_deref() != Ok("1") {
+        0.0
+    } else {
+        std::env::var("MTLVK_PIPELINE_IDLE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(300.0)
+    };
     let pipeline_idle = (pipeline_idle > 0.0).then(|| std::time::Duration::from_secs_f64(pipeline_idle));
     let _ = std::thread::Builder::new().name("trim".into()).spawn(move || {
         let mut last_malloc_trim = std::time::Instant::now();
@@ -325,10 +332,12 @@ fn main() {
     if arg.as_deref() == Some("selftest") {
         exit_with("mtlvk selftest", conn::selftest(&device));
     }
+    let is_dozen = gpu.driver.starts_with("Dozen") || gpu.name.starts_with("Microsoft Direct3D12");
+    conn::set_dozen(is_dozen);
     hang::start(device.clone());
     keepalive::start(device.clone(), &gpu.driver, &CONNS);
     memstat::start(device.clone());
-    start_trim(device.clone());
+    start_trim(device.clone(), is_dozen);
     let path = arg.unwrap_or_else(|| DEFAULT_SOCKET.to_string());
     let _ = std::fs::remove_file(&path);
     if let Some(dir) = std::path::Path::new(&path).parent() {

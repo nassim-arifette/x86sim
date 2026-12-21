@@ -296,6 +296,16 @@ impl Cfg {
         if g.kind == "cpu" && self.var("X86SIM_MOBILE_RUNNER") == "1" && !self.is_set("SIMFB_HZ") {
             self.set("SIMFB_HZ", "30");
         }
+        if self.var("X86SIM_MOBILE_RUNNER") == "1" {
+            // Throttle unwatched headless CA swap completions (~2 Hz vs 60 Hz) across N open phones
+            // and allow iosurfaced to MADV_REMOVE idle volatile surfaces.
+            if !self.is_set("SIMFB_HEADLESS_IDLE_MS") {
+                self.set("SIMFB_HEADLESS_IDLE_MS", "500");
+            }
+            if !self.is_set("X86SIM_IOSURFACE_PURGE_VOLATILE") {
+                self.set("X86SIM_IOSURFACE_PURGE_VOLATILE", "1");
+            }
+        }
     }
 
     /// Auto-discover a local Mesa Dozen ICD under `$XDG_DATA_HOME/x86sim/dozen` on WSL2
@@ -919,6 +929,7 @@ impl Boot {
             if let Some(sibling) = Self::find_sibling_mtlvk(var_dir, st, &key, want) {
                 let s = sibling.to_string_lossy().into_owned();
                 self.cfg.set("X86SIM_MTLVK_SOCKET", &s);
+                mtlvk::record_shared(st, &sibling);
                 info!("sharing mtlvk at {s} (parallel boot), Metal for: {}", self.cfg.var("X86SIM_METAL"));
                 return Some(bin);
             }
@@ -993,11 +1004,31 @@ impl Boot {
             _ => info!("app commands: {}", bridge.describe()),
         }
         let mobile_runner = self.platform == "ios" && self.cfg.var("X86SIM_MOBILE_RUNNER") == "1";
-        let profile = if mobile_runner { "slim".into() } else { self.cfg.or("A64_JOBS", "std") };
+        let profile = if mobile_runner && !self.cfg.is_set("A64_JOBS") { "slim".into() } else { self.cfg.or("A64_JOBS", "std") };
         let mut jobs = jobs::list(self.platform, &self.hostdir, &profile, !fm_mac.is_empty(), !matches!(hid, crate::applesim::Hid::None(_)));
         if mobile_runner {
             // The slim list omits the on-demand installation coordinator needed by simctl install.
-            jobs.push("com.apple.installcoordinationd".into());
+            if !jobs.iter().any(|j| j == "com.apple.installcoordinationd") {
+                jobs.push("com.apple.installcoordinationd".into());
+            }
+            // Drop wallet (~194 MB PSS) and usernotificationsd (~400 MB RSS) by default under
+            // Mobile Runner even if A64_JOBS=std is overridden, unless explicitly requested.
+            if self.cfg.var("X86SIM_ENABLE_WALLET") == "1" {
+                for j in ["com.apple.financed", "com.apple.passd"] {
+                    if !jobs.iter().any(|x| x == j) {
+                        jobs.push(j.into());
+                    }
+                }
+            } else {
+                jobs.retain(|j| j != "com.apple.financed" && j != "com.apple.passd");
+            }
+            if self.cfg.var("X86SIM_ENABLE_NOTIFICATIONS") == "1" {
+                if !jobs.iter().any(|x| x == "com.apple.usernotificationsd") {
+                    jobs.push("com.apple.usernotificationsd".into());
+                }
+            } else {
+                jobs.retain(|j| j != "com.apple.usernotificationsd");
+            }
             // When assistantd runs in dictation-only mode, Siri UI and speech capture stay unused.
             if self.cfg.var("X86SIM_ASSISTANTD") == "dictation" {
                 jobs.retain(|j| j != "com.apple.corespeechd" && j != "com.apple.campo");

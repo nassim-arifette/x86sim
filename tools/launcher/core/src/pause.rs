@@ -51,8 +51,8 @@ fn set(dir: &Path, on: bool) -> Result<()> {
     bail!("{}: did not thaw within 5 s", dir.display())
 }
 
-/// The running device's scope, or why it cannot be paused / resumed
-fn running_scope(inst: &Instance, what: &str) -> Result<PathBuf> {
+/// The running device's scope and state directory, or why it cannot be paused / resumed
+fn running_scope(inst: &Instance, what: &str) -> Result<(PathBuf, PathBuf)> {
     let s = Monitor::default().poll(std::slice::from_ref(inst)).into_iter().next().context("no status")?;
     match s.phase {
         Phase::Off => bail!("{}{}", inst.name, crate::ax::OFF_MARK),
@@ -60,7 +60,8 @@ fn running_scope(inst: &Instance, what: &str) -> Result<PathBuf> {
         Phase::Starting | Phase::Running if !s.home && !paused(&s.state_dir) => bail!("{} is still starting: {what} it once it reached its home screen", inst.name),
         _ => {}
     }
-    scope_dir(&s.state_dir).with_context(|| format!("{} runs without its own systemd scope (no systemd user manager, or X86SIM_IO_MAX=0): it cannot be paused", inst.name))
+    let dir = scope_dir(&s.state_dir).with_context(|| format!("{} runs without its own systemd scope (no systemd user manager, or X86SIM_IO_MAX=0): it cannot be paused", inst.name))?;
+    Ok((dir, s.state_dir))
 }
 
 fn pause_reclaim_enabled() -> bool {
@@ -80,22 +81,28 @@ fn parse_stat_bytes(stat: &str, key: &str) -> u64 {
 /// Computes the cgroup v2 `memory.reclaim` requests for a frozen scope.
 /// Step 1 drops clean file pages (`swappiness=0`, zero swap I/O).
 /// Step 2 (only when swap/zram is enabled on the scope) compresses cold anonymous
-/// pages into zram so a paused phone takes roughly half as much physical RAM.
+/// pages into zram so a paused phone takes ~25-35 MB physical RAM.
 fn adaptive_reclaim_plan(current_bytes: u64, file_bytes: u64, swap_max: Option<&str>, pct: u64) -> Vec<String> {
+    let aggressive = std::env::var("X86SIM_MOBILE_RUNNER").is_ok_and(|v| v == "1");
+    adaptive_reclaim_plan_for(current_bytes, file_bytes, swap_max, pct, aggressive)
+}
+
+fn adaptive_reclaim_plan_for(current_bytes: u64, file_bytes: u64, swap_max: Option<&str>, pct: u64, aggressive: bool) -> Vec<String> {
     const MIB: u64 = 1024 * 1024;
     let swap_on = swap_max.is_some_and(|v| v.trim() != "0");
     let mut plan = Vec::new();
     let file_target_mb = if file_bytes > 0 {
-        ((file_bytes * 3 / 4) / MIB).clamp(128, 2048)
+        let num = if aggressive { file_bytes } else { file_bytes * 3 / 4 };
+        (num / MIB).clamp(128, 4096)
     } else {
         512
     };
     plan.push(format!("{file_target_mb}M swappiness=0\n"));
     if swap_on {
-        let pct = pct.clamp(10, 85);
+        let pct = pct.clamp(10, if aggressive { 100 } else { 85 });
         let remaining_est = current_bytes.saturating_sub(file_target_mb * MIB);
         let base = if current_bytes > 0 { remaining_est.max(current_bytes / 2) } else { 512 * MIB };
-        let anon_target_mb = ((base * pct / 100) / MIB).clamp(256, 3072);
+        let anon_target_mb = ((base * pct / 100) / MIB).clamp(256, 4096);
         plan.push(format!("{anon_target_mb}M\n"));
     }
     plan
@@ -148,6 +155,27 @@ pub(crate) fn reclaim_file_cache_pct(unit: &str, pct: u64) {
     write_reclaim(&dir, &format!("{target_mb}M swappiness=0\n"));
 }
 
+/// Returns true if a GPU helper scope maps a hardware/WDDM Vulkan driver whose UMD
+/// anonymous allocations must not be forcibly swapped out by cgroup `memory.reclaim`.
+fn is_hw_gpu_scope(dir: &Path) -> bool {
+    let Ok(procs) = std::fs::read_to_string(dir.join("cgroup.procs")) else { return false };
+    for line in procs.lines() {
+        let Ok(pid) = line.trim().parse::<u32>() else { continue };
+        let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else { continue };
+        if maps.contains("libvulkan_dzn")
+            || maps.contains("libigd12")
+            || maps.contains("/dev/dxg")
+            || maps.contains("libnvidia")
+            || maps.contains("libvulkan_radeon")
+            || maps.contains("libvulkan_intel")
+            || maps.contains("/dev/dri/renderD")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// If every active phone scope under x86sim.slice is frozen, reclaim cold pages
 /// from shared GPU helper scopes (`x86sim-mtlvk*.scope`) as well.
 fn reclaim_idle_gpu_helpers(slice_dir: &Path) {
@@ -168,6 +196,11 @@ fn reclaim_idle_gpu_helpers(slice_dir: &Path) {
     }
     for dir in mtlvk_scopes {
         write_reclaim(&dir, "128M swappiness=0\n");
+        if is_hw_gpu_scope(&dir) {
+            // Hardware/WSL2 Dozen UMDs map WDDM/DMA structures in anon memory; OP_SUSPEND_SCOPE
+            // already evicted VRAM proxies and trimmed glibc arenas safely without force-swapping UMD state.
+            continue;
+        }
         let swap_max = std::fs::read_to_string(dir.join("memory.swap.max")).ok();
         if swap_max.as_deref().is_some_and(|v| v.trim() != "0") {
             write_reclaim(&dir, "256M\n");
@@ -175,9 +208,88 @@ fn reclaim_idle_gpu_helpers(slice_dir: &Path) {
     }
 }
 
-fn reclaim_frozen(dir: &Path) {
+/// Queue `kTrimSigValue` (host.cpp:on_usr1) to every `libarm64jit.so` process in `dir`
+/// right before freezing so clean file fault-around, FastDispatch tables, gheap free lists,
+/// and glibc arenas are dropped to 0 B before cgroup.freeze=1.
+fn pre_freeze_trim(dir: &Path) {
     if !pause_reclaim_enabled() {
         return;
+    }
+    const TRIM_SIGVAL: i32 = 0x7836_7431; // "x6t1" in host.cpp:on_usr1
+    let Ok(procs) = std::fs::read_to_string(dir.join("cgroup.procs")) else { return };
+    let mut sent = 0usize;
+    for line in procs.lines() {
+        let Ok(pid) = line.trim().parse::<libc::pid_t>() else { continue };
+        if pid <= 1 {
+            continue;
+        }
+        // Only signal processes that actually loaded libarm64jit.so (never darlingserver or native helpers).
+        let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else { continue };
+        if !maps.contains("libarm64jit.so") {
+            continue;
+        }
+        let val = libc::sigval { sival_ptr: TRIM_SIGVAL as usize as *mut libc::c_void };
+        // SAFETY: sigqueue with our translator-tagged SIGUSR1 value is handled exclusively by host.cpp:on_usr1.
+        if unsafe { libc::sigqueue(pid, libc::SIGUSR1, val) } == 0 {
+            sent += 1;
+        }
+    }
+    if sent > 0 {
+        // Brief grace so native memlog/trim threads drop pages before cgroup.freeze halts them.
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// Ask the phone's `mtlvk` helper (shared or dedicated) to evict ONLY this paused phone's
+/// VRAM render-target proxies and idle shader/Mirror allocations while sibling phones stay active.
+fn evict_mtlvk_scope(st: &Path, scope_name: &str) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    const OP_SUSPEND_SCOPE: u32 = 0x5355_5350; // "SUSP"
+    let sock_dir = crate::rundir::sockets(st);
+    let mut socks = Vec::new();
+    for dir in [&sock_dir, st] {
+        if let Ok(shared) = std::fs::read_to_string(dir.join("mtlvk.shared")) {
+            let p = PathBuf::from(shared.trim());
+            if p.exists() && !socks.contains(&p) {
+                socks.push(p);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("mtlvk") && name.ends_with(".sock") {
+                    let p = e.path();
+                    if !socks.contains(&p) {
+                        socks.push(p);
+                    }
+                }
+            }
+        }
+    }
+    let payload = scope_name.as_bytes();
+    let mut msg = Vec::with_capacity(16 + payload.len());
+    msg.extend_from_slice(&OP_SUSPEND_SCOPE.to_le_bytes());
+    msg.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&1u64.to_le_bytes());
+    msg.extend_from_slice(payload);
+    for sock in socks {
+        let Ok(mut s) = UnixStream::connect(&sock) else { continue };
+        let _ = s.set_write_timeout(Some(Duration::from_millis(750)));
+        let _ = s.set_read_timeout(Some(Duration::from_millis(750)));
+        if s.write_all(&msg).is_ok() {
+            let mut reply = [0u8; 20];
+            let _ = s.read_exact(&mut reply);
+        }
+    }
+}
+
+fn reclaim_frozen(dir: &Path, st: &Path) {
+    if !pause_reclaim_enabled() {
+        return;
+    }
+    if let Some(scope_name) = dir.file_name().and_then(|n| n.to_str()) {
+        evict_mtlvk_scope(st, scope_name);
     }
     if !dir.join("memory.reclaim").exists() {
         return;
@@ -186,7 +298,8 @@ fn reclaim_frozen(dir: &Path) {
     let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
     let file = parse_stat_bytes(&stat, "file");
     let swap_max = std::fs::read_to_string(dir.join("memory.swap.max")).ok();
-    let pct = std::env::var("X86SIM_PAUSE_RECLAIM_PCT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(55);
+    let default_pct = if std::env::var("X86SIM_MOBILE_RUNNER").is_ok_and(|v| v == "1") { 95 } else { 55 };
+    let pct = std::env::var("X86SIM_PAUSE_RECLAIM_PCT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_pct);
     for payload in adaptive_reclaim_plan(current, file, swap_max.as_deref(), pct) {
         write_reclaim(dir, &payload);
     }
@@ -197,19 +310,20 @@ fn reclaim_frozen(dir: &Path) {
 
 /// Pauses a running device; false when it was paused already
 pub fn pause(inst: &Instance) -> Result<bool> {
-    let dir = running_scope(inst, "pause")?;
+    let (dir, state_dir) = running_scope(inst, "pause")?;
     if paused_dir(&dir) {
         return Ok(false);
     }
+    pre_freeze_trim(&dir);
     set(&dir, true)?;
-    reclaim_frozen(&dir);
+    reclaim_frozen(&dir, &state_dir);
     tracing::info!(device = %inst.name, "paused");
     Ok(true)
 }
 
 /// Resumes a paused device; false when it was not paused
 pub fn resume(inst: &Instance) -> Result<bool> {
-    let dir = running_scope(inst, "resume")?;
+    let (dir, _) = running_scope(inst, "resume")?;
     if !paused_dir(&dir) {
         return Ok(false);
     }
@@ -234,15 +348,19 @@ mod tests {
     #[test]
     fn pause_reclaim_respects_swap_setting() {
         const MIB: u64 = 1024 * 1024;
-        assert_eq!(adaptive_reclaim_plan(1400 * MIB, 900 * MIB, None, 55), vec!["675M swappiness=0\n"]);
-        assert_eq!(adaptive_reclaim_plan(1400 * MIB, 900 * MIB, Some("0\n"), 55), vec!["675M swappiness=0\n"]);
+        assert_eq!(adaptive_reclaim_plan_for(1400 * MIB, 900 * MIB, None, 55, false), vec!["675M swappiness=0\n"]);
+        assert_eq!(adaptive_reclaim_plan_for(1400 * MIB, 900 * MIB, Some("0\n"), 55, false), vec!["675M swappiness=0\n"]);
         assert_eq!(
-            adaptive_reclaim_plan(1400 * MIB, 900 * MIB, Some("max\n"), 55),
+            adaptive_reclaim_plan_for(1400 * MIB, 900 * MIB, Some("max\n"), 55, false),
             vec!["675M swappiness=0\n", "398M\n"]
         );
         assert_eq!(
-            adaptive_reclaim_plan(3000 * MIB, 1000 * MIB, Some("1073741824\n"), 60),
+            adaptive_reclaim_plan_for(3000 * MIB, 1000 * MIB, Some("1073741824\n"), 60, false),
             vec!["750M swappiness=0\n", "1350M\n"]
+        );
+        assert_eq!(
+            adaptive_reclaim_plan_for(1400 * MIB, 900 * MIB, Some("max\n"), 95, true),
+            vec!["900M swappiness=0\n", "665M\n"]
         );
     }
 

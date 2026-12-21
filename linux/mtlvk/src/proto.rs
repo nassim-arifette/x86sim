@@ -24,6 +24,8 @@ pub const RPS_NEW: u32 = 19;
 pub const DSS_NEW: u32 = 20;
 pub const TEX_NEW_BUF: u32 = 21;
 pub const TEX_VIEW: u32 = 22;
+/// x86Sim control opcode: evict VRAM proxies and idle host caches for every connection in a paused systemd scope.
+pub const OP_SUSPEND_SCOPE: u32 = 0x5355_5350;
 
 pub const EV_CB_DONE: u32 = 100;
 

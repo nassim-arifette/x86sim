@@ -206,6 +206,11 @@ pub fn resolve<'a>(want: &str, l: &'a [Gpu]) -> Option<&'a Gpu> {
 pub fn serves(helper: Option<&HelperGpu>, want: &str, l: Option<&[Gpu]>) -> bool {
     let want = if want.is_empty() { "auto" } else { want };
     let Some(h) = helper else { return want == "auto" };
+    // Two phones that both asked for the host's default "auto" GPU always share the running
+    // auto helper, even if `gpu::list()` ran without per-boot driver env (e.g. WSL2 Dozen).
+    if want == "auto" && h.want == "auto" {
+        return true;
+    }
     match l.and_then(|l| resolve(want, l)) {
         Some(g) => g.uuid == h.uuid,
         None => h.want == want || (want == "cpu" && h.kind == "cpu"),

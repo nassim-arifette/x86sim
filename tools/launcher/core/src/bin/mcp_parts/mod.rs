@@ -231,6 +231,14 @@ fn tools() -> Value {
                     "type": "integer", "description": "Optional poll interval in ms when exact=true."
                 });
             }
+            if let Some(ss) = v.iter_mut().find(|tool| tool["name"] == "screenshot") {
+                ss["inputSchema"]["properties"]["if_none_match"] = json!({
+                    "type": "integer", "description": "Skip PNG encoding and return structuredContent.unchanged=true when the newest frame seq equals this value."
+                });
+                ss["inputSchema"]["properties"]["max_width"] = json!({
+                    "type": "integer", "description": "Optional max pixel width for downscaled preview encoding."
+                });
+            }
             v.push(json!({
                 "name": "exact_tap_and_wait",
                 "description": "Tap an exact visible label/id on iOS and wait in-process for a target exact label/id to appear, returning the matched snapshot.",
@@ -382,6 +390,8 @@ enum Answer {
     Text(String, Option<Value>),
     /// base64, caption, MIME type
     Image(String, String, &'static str),
+    /// base64, caption, MIME type, structured metadata (seq, native dimensions)
+    ImageMeta(String, String, &'static str, Value),
     /// MCP content parts as they are (batch)
     Parts(Vec<Value>),
 }
@@ -391,7 +401,9 @@ fn parts_of(a: Answer) -> Vec<Value> {
     match a {
         Answer::Json(v) => vec![json!({"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()})],
         Answer::Text(t, _) => vec![json!({"type": "text", "text": t})],
-        Answer::Image(b64, caption, mime) => vec![json!({"type": "image", "data": b64, "mimeType": mime}), json!({"type": "text", "text": caption})],
+        Answer::Image(b64, caption, mime) | Answer::ImageMeta(b64, caption, mime, _) => {
+            vec![json!({"type": "image", "data": b64, "mimeType": mime}), json!({"type": "text", "text": caption})]
+        }
         Answer::Parts(p) => p,
     }
 }
@@ -497,6 +509,26 @@ fn png_to_jpeg(png: &[u8], quality: u8) -> anyhow::Result<Vec<u8>> {
     let mut out = vec![];
     jpeg_encoder::Encoder::new(&mut out, quality).encode(&buf[..info.buffer_size()], info.width as u16, info.height as u16, ct)?;
     Ok(out)
+}
+
+/// Fast nearest-neighbor RGB downscale for preview thumbnails (`screenshot` with `max_width`).
+fn resize_rgb_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw.saturating_mul(sh).saturating_mul(3) {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        let sy = (y * sh) / dh;
+        let srow = &src[sy * sw * 3..(sy + 1) * sw * 3];
+        let drow = &mut out[y * dw * 3..(y + 1) * dw * 3];
+        for x in 0..dw {
+            let sx = (x * sw) / dw;
+            let so = sx * 3;
+            let do_ = x * 3;
+            drow[do_..do_ + 3].copy_from_slice(&srow[so..so + 3]);
+        }
+    }
+    out
 }
 
 /// The tool takes a device
@@ -839,7 +871,7 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
             return Ok(Answer::Text(text, None));
         }
         "tap" | "long_press" => {
-            let hold = if name == "long_press" { a["ms"].as_u64().unwrap_or(800) } else { a["hold_ms"].as_u64().unwrap_or(if mobile_runner_exact_tap() { 16 } else { 80 }) };
+            let hold = if name == "long_press" { a["ms"].as_u64().unwrap_or(800) } else { a["hold_ms"].as_u64().unwrap_or(if mobile_runner_exact_tap() { 35 } else { 80 }) };
             if let Some(label) = a.get("exact_label") {
                 anyhow::ensure!(mobile_runner_exact_tap() && name == "tap" && after == ax::After::None
                     && ["target", "role", "x", "y"].iter().all(|k| a.get(*k).is_none()),
@@ -1024,13 +1056,36 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
             };
             // the whole screen or a region: encoded once, as asked
             let frame = frame.ok_or_else(|| anyhow::anyhow!("{}: no frame", inst.name))?;
-            let (rgb, w, h) = ax::screenshot_rgb_of(&inst, &frame, div, region)?;
+            let if_none_match = a["if_none_match"].as_u64();
+            if region.is_none() && if_none_match == Some(frame.seq) && a["path"].as_str().is_none_or(str::is_empty) {
+                return Ok(Answer::Text(
+                    format!("{} screen unchanged (frame {})", inst.name, frame.seq),
+                    Some(json!({"unchanged": true, "seq": frame.seq})),
+                ));
+            }
+            let (mut rgb, mut w, mut h) = ax::screenshot_rgb_of(&inst, &frame, div, region)?;
+            let (nat_w, nat_h) = (w, h);
+            if let Some(mw) = a["max_width"].as_u64().map(|v| v as usize).filter(|&mw| mw > 0 && mw < w) {
+                let mh = (((h as u64) * (mw as u64) + ((w / 2) as u64)) / (w as u64)).max(1) as usize;
+                rgb = resize_rgb_nearest(&rgb, w, h, mw, mh);
+                w = mw;
+                h = mh;
+            }
             let what = region.map(|r| format!("region {r:?}")).unwrap_or_else(|| "screen".into());
             let caption = format!("{} {what}, {w}x{h} px{note}", inst.name);
-            return match jpeg {
-                Some(q) => save_as(&ax::jpeg_rgb(&rgb, w, h, q)?, caption, "image/jpeg"),
-                None => save_as(&ax::png_rgb(&rgb, w, h)?, caption, "image/png"),
+            let encoded = match jpeg {
+                Some(q) => (ax::jpeg_rgb(&rgb, w, h, q)?, "image/jpeg"),
+                None => (ax::png_rgb(&rgb, w, h)?, "image/png"),
             };
+            if a["path"].as_str().is_none_or(str::is_empty) && (if_none_match.is_some() || a["max_width"].is_u64()) {
+                return Ok(Answer::ImageMeta(
+                    ax::base64(&encoded.0),
+                    caption,
+                    encoded.1,
+                    json!({"seq": frame.seq, "native_width": nat_w, "native_height": nat_h, "width": w, "height": h}),
+                ));
+            }
+            return save_as(&encoded.0, caption, encoded.1);
         }
         "aot_status" => {
             // the phone's iOS version decides the image and its cache dir
@@ -1112,6 +1167,7 @@ fn call_result(name: &str, args: &Value) -> Value {
         Ok(Answer::Text(t, None)) => json!({"content": [{"type": "text", "text": t}]}),
         Ok(Answer::Text(t, Some(v))) => json!({"content": [{"type": "text", "text": t}], "structuredContent": versioned(v)}),
         Ok(Answer::Image(b64, caption, mime)) => json!({"content": [{"type": "image", "data": b64, "mimeType": mime}, {"type": "text", "text": caption}]}),
+        Ok(Answer::ImageMeta(b64, caption, mime, v)) => json!({"content": [{"type": "image", "data": b64, "mimeType": mime}, {"type": "text", "text": caption}], "structuredContent": versioned(v)}),
         Ok(Answer::Parts(p)) => json!({"content": p}),
         Err(e) => {
             // an error on a phone whose SpringBoard is stuck: say so, and how to restart it

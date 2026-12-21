@@ -650,6 +650,73 @@ fn bytes_hash(bytes: &[u8]) -> u64 {
 /// A VRAM render target's surface: memfd (dev, inode, offset of the plane), bytes per row, width, height, pixel format.
 type VramKey = (u64, u64, u64, u64, u64, u64, u32);
 
+/// x86Sim: metadata kept for a VRAM proxy evicted when its phone is paused, so the first resumed GPU call
+/// recreates the device-local texture at the exact same set-1 index (invariant `gpuResourceID`) and blits
+/// pixels back from the host IOSurface memfd.
+struct EvictedProxy {
+    desc: TextureDescriptor,
+    key: Option<VramKey>,
+}
+
+struct ScopeEntry {
+    scope: Option<String>,
+    evfd: OwnedFd,
+    evict_req: std::sync::atomic::AtomicBool,
+    done: (Mutex<u64>, std::sync::Condvar),
+}
+
+static ACTIVE_SCOPES: std::sync::LazyLock<Mutex<HashMap<usize, Arc<ScopeEntry>>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static IS_DOZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_dozen(on: bool) {
+    IS_DOZEN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Signal every live connection belonging to `scope` to evict its VRAM proxies and idle host caches,
+/// wait briefly for them to finish, then drop idle compiled pipelines and trim glibc arenas.
+fn suspend_scope(device: &Device, scope: &str) -> u32 {
+    if scope.is_empty() {
+        return 0;
+    }
+    let targets: Vec<(Arc<ScopeEntry>, u64)> = {
+        let map = ACTIVE_SCOPES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.values()
+            .filter(|e| e.scope.as_deref() == Some(scope))
+            .map(|e| {
+                let g = *e.done.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                e.evict_req.store(true, std::sync::atomic::Ordering::Release);
+                let one: u64 = 1;
+                // SAFETY: evfd is owned by Arc<ScopeEntry>, valid while borrowed here.
+                unsafe { libc::write(e.evfd.as_raw_fd(), (&one as *const u64).cast(), 8) };
+                (e.clone(), g)
+            })
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+    for (entry, prev) in &targets {
+        let mut g = entry.done.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *g == *prev {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+            let (ng, res) = entry.done.1.wait_timeout(g, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
+            g = ng;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+    let forgotten = if IS_DOZEN.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var("MTLVK_FORCE_PIPELINE_IDLE").as_deref() != Ok("1")
+    {
+        0
+    } else {
+        device.forget_idle_contents(std::time::Duration::ZERO)
+    };
+    // SAFETY: plain libc call to return freed arena pages to the OS.
+    unsafe { libc::malloc_trim(0) };
+    eprintln!("{} mtlvk: suspend_scope {scope}: signaled {} conn(s), forgot {forgotten} idle compiled content(s)", log_time(), targets.len());
+    targets.len() as u32
+}
+
 pub type Sink = Arc<dyn Fn(u32, u64, Vec<u8>) + Send + Sync>;
 
 pub struct State {
@@ -702,6 +769,9 @@ pub struct State {
     /// x86Sim RAM 2: the `shared_vram` key of each proxied texture: the VRAM texture goes with the last proxy of its
     /// surface (it was kept for good: 8 full-screen surfaces, ~100 MB of VRAM, after Settings and Maps).
     proxy_keys: HashMap<u64, VramKey>,
+    /// x86Sim: VRAM proxies evicted while this phone is paused (`OP_SUSPEND_SCOPE`), keyed by Metal texture id.
+    /// Their set-1 indices stay pinned in `idx` so rehydration preserves `gpuResourceID`.
+    evicted_proxies: HashMap<u64, EvictedProxy>,
     /// x86Sim: the surfaces drawn through a VRAM texture (a render-target proxy was made over them): a host-written
     /// proxy over one shares that texture, which holds what the GPU drew, so its bytes are not checked for a change
     drawn: std::collections::HashSet<VramKey>,
@@ -971,6 +1041,7 @@ impl State {
             proxy_views: HashMap::new(),
             shared_vram: HashMap::new(),
             proxy_keys: HashMap::new(),
+            evicted_proxies: HashMap::new(),
             drawn: Default::default(),
             buf_keys: HashMap::new(),
             written: Default::default(),
@@ -1147,6 +1218,7 @@ impl State {
                     self.mirror_spans.remove(&m.buffer.gpu_address());
                 }
                 self.proxies.remove(&id);
+                self.evicted_proxies.remove(&id);
                 self.over.remove(&id);
                 self.proxy_views.remove(&id);
                 self.buf_keys.remove(&id);
@@ -2363,6 +2435,103 @@ impl State {
         Ok(())
     }
 
+    /// x86Sim: evict VRAM proxies (without active views) and idle host caches for a paused phone while keeping
+    /// each proxy's set-1 descriptor index pinned in `self.idx` so `gpuResourceID` stays invariant on resume.
+    fn evict_idle_vram(&mut self) -> (usize, u64) {
+        // Wait briefly for any last pre-freeze command buffer on this connection to copy back into IOSurfaces.
+        let t0 = std::time::Instant::now();
+        while crate::hang::in_flight(self.conn) > 0 {
+            if t0.elapsed() >= std::time::Duration::from_millis(250) {
+                return (0, 0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let has_view: std::collections::HashSet<u64> = self.proxy_views.values().copied().collect();
+        let pinned_keys: std::collections::HashSet<VramKey> = self
+            .proxy_keys
+            .iter()
+            .filter(|(id, _)| has_view.contains(id))
+            .map(|(_, &k)| k)
+            .collect();
+        let mut evicted_count = 0usize;
+        let mut freed_bytes = 0u64;
+        let proxy_ids: Vec<u64> = self.proxies.keys().copied().collect();
+        let mut evicted_keys: std::collections::HashSet<VramKey> = std::collections::HashSet::new();
+        for id in proxy_ids {
+            if has_view.contains(&id) || self.evicted_proxies.contains_key(&id) {
+                continue;
+            }
+            let key = self.proxy_keys.get(&id).copied();
+            if key.is_some_and(|k| pinned_keys.contains(&k)) {
+                continue;
+            }
+            let Some(Obj::Tex(tex)) = self.objs.remove(&id) else { continue };
+            let desc = tex.descriptor().clone();
+            if let Some(k) = key {
+                if evicted_keys.insert(k) {
+                    freed_bytes += tex_bytes(&desc);
+                }
+                self.shared_vram.remove(&k);
+            } else {
+                freed_bytes += tex_bytes(&desc);
+            }
+            self.evicted_proxies.insert(id, EvictedProxy { desc, key });
+            evicted_count += 1;
+        }
+        self.lib_bytes.clear();
+        self.lib_bytes.shrink_to_fit();
+        for m in self.mirrors.values() {
+            let mut s = m.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.clear();
+            s.shrink_to_fit();
+        }
+        if evicted_count > 0 {
+            eprintln!(
+                "{} mtlvk: conn{}: evicted {evicted_count} VRAM proxy(ies) (~{} MB) for paused phone",
+                log_time(),
+                self.conn,
+                freed_bytes >> 20
+            );
+        }
+        (evicted_count, freed_bytes)
+    }
+
+    /// Re-create evicted VRAM proxies at their pinned set-1 indices and blit their host IOSurface pages back
+    /// before servicing the first post-resume GPU request.
+    fn rehydrate_evicted_vram(&mut self) -> Res<()> {
+        if self.evicted_proxies.is_empty() {
+            return Ok(());
+        }
+        let mut items: Vec<(u64, EvictedProxy)> = self.evicted_proxies.drain().collect();
+        // Process proxies owning a set-1 descriptor index first so shared VramKeys recreate with the exact index.
+        items.sort_by_key(|(id, _)| (!self.idx.contains_key(id), *id));
+        let count = items.len();
+        for (id, ev) in items {
+            let Some(p) = self.proxies.get(&id) else { continue };
+            if let Some(v) = ev.key.and_then(|k| self.shared_vram.get(&k).cloned()) {
+                self.objs.insert(id, Obj::Tex(v));
+                continue;
+            }
+            let index = self.idx.get(&id).map(|&(_, i)| i);
+            let v = self.device.new_texture(&ev.desc, index).map_err(err("rehydrate new_texture"))?;
+            if let Some(m) = self.mirrors.get(&p.buf_id) {
+                m.to_gpu();
+            }
+            let (w, h) = (ev.desc.width, ev.desc.height);
+            let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
+            self.helper_blit(|e| e.copy_from_buffer(&p.buf, layout, [w, h, 1], &v, place(0, 0, [0; 3])))?;
+            p.hash.set(None);
+            p.changes.set(0);
+            p.volatile.set(0);
+            if let Some(k) = ev.key {
+                self.shared_vram.insert(k, v.clone());
+            }
+            self.objs.insert(id, Obj::Tex(v));
+        }
+        eprintln!("{} mtlvk: conn{}: rehydrated {count} VRAM proxy(ies) on resume", log_time(), self.conn);
+        Ok(())
+    }
+
     /// x86Sim (issue #37): what one command adds to its command buffer's summary (`crate::hang`), read from the
     /// command's own bytes, apart from its decoding.
     fn summarize(&self, sum: &mut crate::hang::Summary, kind: u32, body: &[u8]) {
@@ -3141,27 +3310,29 @@ fn scope_of(pid: i32) -> Option<String> {
     Some(unit.to_string())
 }
 
-fn peer_of(fd: std::os::fd::RawFd) -> String {
+fn peer_info(fd: std::os::fd::RawFd) -> (String, Option<String>) {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: fd is the connection's socket; cred and len are valid for the call
     let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len) };
     if r != 0 || cred.pid <= 0 {
-        return "?".into();
+        return ("?".into(), None);
     }
     let prog = std::fs::read(format!("/proc/{}/cmdline", cred.pid))
         .ok()
         .and_then(|c| c.split(|b| *b == 0).next().map(|a| String::from_utf8_lossy(a).rsplit('/').next().unwrap_or("").to_string()))
         .unwrap_or_default();
-    match scope_of(cred.pid) {
+    let scope = scope_of(cred.pid);
+    let label = match &scope {
         Some(scope) => format!("pid {} {prog}, {scope}", cred.pid),
         None => format!("pid {} {prog}", cred.pid),
-    }
+    };
+    (label, scope)
 }
 
 pub fn serve(n: usize, device: Device, stream: UnixStream) {
     let fd = stream.as_raw_fd();
-    let peer = peer_of(fd);
+    let (peer, peer_scope) = peer_info(fd);
     let outbox = Arc::new(Outbox { fd, q: Mutex::new(OutboxQ::default()), more: std::sync::Condvar::new() });
     let writer = stream.try_clone().expect("clone stream");
     let ob = outbox.clone();
@@ -3186,6 +3357,29 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
         }
     }
     let _close = CloseOutbox(outbox);
+    // Register an eventfd so OP_SUSPEND_SCOPE can wake an idle connection belonging to a paused phone.
+    // SAFETY: eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) has no preconditions.
+    let raw_evfd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    let scope_entry = if raw_evfd >= 0 {
+        // SAFETY: raw_evfd is a fresh owned fd from eventfd().
+        let entry = Arc::new(ScopeEntry {
+            scope: peer_scope.clone(),
+            evfd: unsafe { OwnedFd::from_raw_fd(raw_evfd) },
+            evict_req: std::sync::atomic::AtomicBool::new(false),
+            done: (Mutex::new(0), std::sync::Condvar::new()),
+        });
+        ACTIVE_SCOPES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(n, entry.clone());
+        Some(entry)
+    } else {
+        None
+    };
+    struct UnregisterScope(usize);
+    impl Drop for UnregisterScope {
+        fn drop(&mut self) {
+            ACTIVE_SCOPES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+        }
+    }
+    let _unreg = UnregisterScope(n);
     let mut state = match State::new(device, out.clone()) {
         Ok(s) => s,
         Err(e) => {
@@ -3207,6 +3401,34 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
         eprintln!("{} mtlvk: conn{n}: closed ({why}; {peer}; {in_flight} command buffer(s) in flight); {}", log_time(), index_use());
     };
     loop {
+        if let Some(entry) = &scope_entry {
+            let mut pfds = [
+                libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: entry.evfd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            loop {
+                // SAFETY: pfds points to 2 valid pollfd entries.
+                let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if pfds[1].revents & libc::POLLIN != 0 {
+                let mut cnt = 0u64;
+                // SAFETY: reading 8-byte counter from our non-blocking eventfd.
+                unsafe { libc::read(entry.evfd.as_raw_fd(), (&mut cnt as *mut u64).cast(), 8) };
+                if entry.evict_req.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    let _ = state.evict_idle_vram();
+                    let mut g = entry.done.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *g = g.wrapping_add(1);
+                    entry.done.1.notify_all();
+                }
+                if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                    continue;
+                }
+            }
+        }
         let (hdr, passed) = match recv_header(fd) {
             Ok(h) => h,
             Err(e) => {
@@ -3221,6 +3443,19 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
         if reader.read_exact(&mut payload).is_err() {
             closed("truncated message".into(), state);
             return;
+        }
+        if op == OP_SUSPEND_SCOPE {
+            let scope = String::from_utf8_lossy(&payload).trim().to_string();
+            let count = suspend_scope(&state.device, &scope);
+            if seq != 0 {
+                out(op | REPLY, seq, count.to_le_bytes().to_vec());
+            }
+            continue;
+        }
+        if !state.evicted_proxies.is_empty() && op != OBJ_DEL {
+            if let Err(e) = state.rehydrate_evicted_vram() {
+                eprintln!("{} mtlvk: conn{n}: rehydrate_evicted_vram failed: {e}", log_time());
+            }
         }
         if state.log {
             eprintln!("mtlvk: conn{n}: op {op} size {size} seq {seq}{}", if passed.is_some() { " +fd" } else { "" });
@@ -3431,6 +3666,30 @@ pub fn selftest(device: &Device) -> Res<()> {
         if bad_px != 0 || bad_pad != 0 {
             return Err(format!("stride mismatch: {bad_px} wrong texels, {bad_pad} pad bytes clobbered (tight write into padded IOSurface)"));
         }
+        // Verify OP_SUSPEND_SCOPE VRAM proxy eviction and transparent rehydration keep gpuResourceID and texels invariant.
+        let rid_before = s.tex(0x102)?.gpu_resource_id().to_bits();
+        let (ev_n, ev_b) = s.evict_idle_vram();
+        if ev_n == 0 || ev_b == 0 || s.objs.contains_key(&0x102) || !s.evicted_proxies.contains_key(&0x102) {
+            return Err(format!("evict_idle_vram did not evict proxy 0x102 (n={ev_n}, bytes={ev_b})"));
+        }
+        s.rehydrate_evicted_vram()?;
+        let rid_after = s.tex(0x102)?.gpu_resource_id().to_bits();
+        if rid_before != rid_after || !s.evicted_proxies.is_empty() {
+            return Err(format!("rehydrate_evicted_vram changed gpuResourceID: {rid_before:#x} -> {rid_after:#x}"));
+        }
+        let mut w = Wr::default();
+        w.u64(0x102).u64(0).u64(0).u64(0).u64(1).u64(1).u64(1).u32(0).u32(0).u64(4).u64(4).u64(4);
+        let got = s.handle(TEX_GETBYTES, &w.0, None).unwrap();
+        let px = &got[16..20];
+        if px[0] > 1 || px[1] > 1 || px[2] < 254 || px[3] < 254 {
+            return Err(format!("rehydrate_evicted_vram lost pixels: BGRA={px:?}"));
+        }
+        for id in [0x102u64, 0x101] {
+            let mut w = Wr::default();
+            w.u64(id);
+            s.handle(OBJ_DEL, &w.0, None);
+        }
+        println!("VRAM proxy evict+rehydrate ok (gpuResourceID {rid_before:#x} invariant, BGRA={px:?})");
         unsafe {
             libc::munmap(base.cast(), bytes);
             libc::close(memfd);

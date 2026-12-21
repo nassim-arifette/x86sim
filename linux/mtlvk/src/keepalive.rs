@@ -14,18 +14,31 @@
 
 use metal2vulkan_runtime::{Buffer, Device, MemoryClass};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 static LAST_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
+static WAKE: LazyLock<(Mutex<u64>, Condvar)> = LazyLock::new(|| (Mutex::new(0), Condvar::new()));
 
 fn mono_ns() -> u64 {
     EPOCH.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
-/// Record real GPU work so Dozen keepalive only stays warm during active interaction windows.
+/// Record real GPU work so Dozen keepalive only stays warm during active interaction windows
+/// and sleeps with 0 wakeups/sec on the Condvar when all phones are idle or paused.
 pub fn note_activity() {
-    LAST_ACTIVITY_NS.store(mono_ns().max(1), Ordering::Relaxed);
+    let now = mono_ns().max(1);
+    let prev = LAST_ACTIVITY_NS.swap(now, Ordering::Relaxed);
+    // Avoid taking the wakeup mutex on every 60 Hz commit while already actively ticking;
+    // only notify when transitioning out of idle (>250 ms since previous commit).
+    if prev == 0 || now.saturating_sub(prev) >= 250_000_000 {
+        let (mu, cv) = &*WAKE;
+        if let Ok(mut g) = mu.lock() {
+            *g = g.wrapping_add(1);
+            cv.notify_one();
+        }
+    }
 }
 
 fn active_window_ns(knob: Option<&str>) -> u64 {
@@ -81,6 +94,17 @@ pub fn start(device: Device, driver: &str, conns: &'static AtomicUsize) {
         window_ns / 1_000_000
     );
     let _ = std::thread::Builder::new().name("gpu-keepalive".into()).spawn(move || loop {
+        if !should_tick(conns.load(Ordering::Relaxed), mono_ns(), LAST_ACTIVITY_NS.load(Ordering::Relaxed), window_ns) {
+            if window_ns > 0 {
+                // Sleep with 0 wakeups/sec until real GPU work resumes (or safety wakeup every 2 s if conns changed).
+                let (mu, cv) = &*WAKE;
+                let g = mu.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = cv.wait_timeout(g, Duration::from_secs(2));
+            } else {
+                std::thread::sleep(every);
+            }
+            continue;
+        }
         std::thread::sleep(every);
         if !should_tick(conns.load(Ordering::Relaxed), mono_ns(), LAST_ACTIVITY_NS.load(Ordering::Relaxed), window_ns) {
             continue;

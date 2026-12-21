@@ -106,6 +106,7 @@ struct disp {
 	struct ring_hdr* ring;
 	size_t ring_slot_bytes;
 	uint64_t ring_frames;
+	uint64_t ring_open_ns;
 	uint64_t ring_last_ns;   // RAM 15: last frame copied; ring_trimmed: the slots but the latest given back
 	uint64_t ring_pub_ns;    // RAM 14: last publish (a copy, or a repeated frame republished)
 	bool ring_trimmed;
@@ -530,6 +531,7 @@ static void ring_open(struct disp* D, size_t stride, size_t height) {
 	close(fd);
 	if (m == MAP_FAILED) { unlink(tmp); fprintf(stderr, "simfb: frame ring mmap failed\n"); return; }
 	D->ring = ring = m;
+	D->ring_open_ns = now_ns();
 	ring->magic = 'RBFS';   // "SFBR" in memory (little-endian)
 	ring->version = 3;   // 2: every publish wakes futex waiters on the low word of seq (ring_wake); 3: want_ns (Load 1)
 	atomic_store(&ring->want_ns, wall_ns() + 20000000000ull);   // the boot's first frames go out as before
@@ -605,6 +607,7 @@ static bool same_frame(const char* a, const char* b, size_t stride, uint32_t h) 
 // as soon as a reader wants frames again (checked every 100 ms), so the ring always ends on the last frame. A held
 // surface is CA's newest presented one, which it does not draw into again before two newer presents.
 static uint64_t lazy_ns = 1;   // 1: not read yet
+static uint64_t headless_idle_ns = 1;  // 1: not read yet (SIMFB_HEADLESS_IDLE_MS: throttle CA swap callback when unwatched)
 static dispatch_source_t lazy_timer;
 static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns, bool synced);
 // Load 1b: a reader that does not stamp want_ns (a web server, launcher or tool built before ring version 3) but waits
@@ -985,13 +988,13 @@ static void present_watchdog(struct disp* D, uint64_t id) {
 }
 
 EXPORT bool SFBSwapchainSwapSubmit(SFBSwapchainRef sc, CFErrorRef* e) {
+	struct disp* D = sc->d ?: &disps[0];
 	IOSurfaceRef s = sc->pending;
 	sc->pending = NULL;
 	if (s) {
 		static dispatch_once_t once;
 		dispatch_once(&once, ^{ dump_q = dispatch_queue_create("simfb.dump", DISPATCH_QUEUE_SERIAL); });
 		CFRetain(sc);
-		struct disp* D = sc->d ?: &disps[0];
 		struct waiting* present = D->present;
 		pthread_mutex_lock(&gpu_lock);
 		D->st_submits++;
@@ -1017,13 +1020,34 @@ EXPORT bool SFBSwapchainSwapSubmit(SFBSwapchainRef sc, CFErrorRef* e) {
 	dispatch_queue_t q = sc->cb_queue ?: dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 	sc->cb = NULL;
 	if (cb) {
-		uint64_t now = mach_absolute_time();
+		if (headless_idle_ns == 1) {
+			const char* e = getenv("SIMFB_HEADLESS_IDLE_MS");
+			long ms = e ? atol(e) : 0;
+			headless_idle_ns = ms > 0 ? (uint64_t)ms * 1000000ull : 0;
+		}
+		uint64_t delay_ns = 0;
+		if (headless_idle_ns > 0 && D->ring && !lazy_wanted(D) &&
+		    (D->ring_trimmed || (D->ring_open_ns && now_ns() - D->ring_open_ns >= 45000000000ull))) {
+			delay_ns = headless_idle_ns;
+		}
 		CFRetain(sc);
-		dispatch_async(q, ^{
-			cb(NULL, sc, now, now + 16666666, ctx);
-			Block_release(cb);
-			CFRelease(sc);
-		});
+		if (delay_ns > 0) {
+			// Headless / unwatched phone: throttle CA's swap completion pacing so backboardd +
+			// metalhostd + mtlvk drop from 60 Hz to ~1-2 Hz until a viewer/screenshot reads the ring.
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ns), q, ^{
+				uint64_t now = mach_absolute_time();
+				cb(NULL, sc, now, now + 16666666, ctx);
+				Block_release(cb);
+				CFRelease(sc);
+			});
+		} else {
+			uint64_t now = mach_absolute_time();
+			dispatch_async(q, ^{
+				cb(NULL, sc, now, now + 16666666, ctx);
+				Block_release(cb);
+				CFRelease(sc);
+			});
+		}
 	}
 	return true;
 }

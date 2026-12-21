@@ -1289,10 +1289,19 @@ static void (*g_darling_usr1)(int, siginfo_t *, void *) = nullptr;
 // when the guest has a SIGUSR1 action of its own (callservicesd, a dispatch signal source), which made such processes
 // impossible to profile or attach to at run time.
 constexpr int kToolSigValue = 0x78367331;  // "x6s1"
+// Pre-freeze memory shed queued by pause.rs right before cgroup.freeze=1: immediately runs
+// file_trim_once() + fastdispatch_trim() + full gheap scavenge + malloc_trim(0) so cold pages
+// are dropped to 0 B instead of occupying zram.
+constexpr int kTrimSigValue = 0x78367431;  // "x6t1"
+static std::atomic<int> g_trim_req{0};
+static void file_trim_once();
+static void fastdispatch_trim();
+extern void a64_gheap_scavenge_all();
 static void on_usr1(int sig, siginfo_t *si, void *uc) {
     const bool tool = si && si->si_code == SI_QUEUE && si->si_value.sival_int == kToolSigValue;
-    if (!tool && g_darling_usr1 && guest_sig_action_set(30 /* Darwin SIGUSR1 */)) { g_darling_usr1(sig, si, uc); return; }
-    if (!tool) {
+    const bool trim = si && si->si_code == SI_QUEUE && si->si_value.sival_int == kTrimSigValue;
+    if (!tool && !trim && g_darling_usr1 && guest_sig_action_set(30 /* Darwin SIGUSR1 */)) { g_darling_usr1(sig, si, uc); return; }
+    if (!tool && !trim) {
         // SIG_DFL, then the signal again: SIGUSR1 is blocked in this handler, so it is delivered (and ends the whole
         // process) when the handler returns
         struct sigaction dfl{};
@@ -1302,6 +1311,7 @@ static void on_usr1(int sig, siginfo_t *si, void *uc) {
         return;
     }
     const int e = errno;
+    if (trim) g_trim_req.fetch_add(1, std::memory_order_relaxed);
     sem_post(&g_memlog_sem);  // async-signal-safe
     errno = e;
 }
@@ -1318,6 +1328,13 @@ static void start_memlog() {
         for (;;) {
             if (sem_wait(&g_memlog_sem) != 0) continue;  // EINTR
             while (sem_trywait(&g_memlog_sem) == 0) {}    // signals sent while this one waited: one dump for all
+            if (g_trim_req.exchange(0, std::memory_order_relaxed) > 0) {
+                file_trim_once();
+                fastdispatch_trim();
+                a64_gheap_scavenge_all();
+                malloc_trim(0);
+                continue;
+            }
             // x86sim debug / x86sim profile: a request to start the debugger stub, or to start / stop a profile
             if (prof_check_request() | dbg_check_request()) continue;
             memlog_once(true);
@@ -2103,6 +2120,12 @@ __attribute__((constructor(101))) static void a64_penv() {
 // mappings and never used THP here. Per process (inherited across fork/exec), not a host setting.
 // X86SIM_A64_THP=1 keeps the host default.
 __attribute__((constructor(102))) static void a64_no_thp() {
+    // Opt all arm64 guest processes into Linux KSM (PR_SET_MEMORY_MERGE = 67, Linux 6.4+) unless X86SIM_KSM=0.
+    // Harmless EINVAL on older kernels or hosts without CONFIG_KSM.
+    const char *ksm = getenv("X86SIM_KSM");
+    if (!ksm || atoi(ksm) != 0) {
+        prctl(67, 1, 0, 0, 0);
+    }
     const char *e = getenv("X86SIM_A64_THP");
     if (e && atoi(e) == 1) return;
     // Perf 12: with the AOT image's huge-page copy (X86SIM_A64_AOT_HUGE=1), except what asks for it: this prctl had

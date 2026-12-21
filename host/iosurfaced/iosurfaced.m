@@ -87,7 +87,23 @@ typedef struct Surf {
 	int refs;           // sum of all connections' references
 	int useCount, catUse[16];
 	uint32_t yuvMatrix;
+	uint32_t purgeable;  // IOSurfacePurgeableState: 0=NonVolatile, 1=Volatile, 2=Empty
 } Surf;
+
+static long iosurf_linux_madvise(void* addr, size_t len, int advice) {
+	register long x0 __asm__("x0") = (long)addr, x1 __asm__("x1") = (long)len, x2 __asm__("x2") = (long)advice;
+	register long x8 __asm__("x8") = 28; // Linux __NR_madvise
+	__asm__ volatile("svc #0xfffe" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+	return x0;
+}
+
+static void iosurf_punch(Surf* s) {
+	if (!s->mem || s->mapsize == 0 || s->useCount > 0) return;
+	// MADV_REMOVE (9) punches holes in tmpfs/memfd shmem pages; fall back to MADV_DONTNEED (4).
+	if (iosurf_linux_madvise(s->mem, s->mapsize, 9) != 0) {
+		iosurf_linux_madvise(s->mem, s->mapsize, 4);
+	}
+}
 
 static NSMutableDictionary<NSNumber*, NSValue*>* gByID;    // id -> Surf*
 static NSMutableDictionary<NSNumber*, NSNumber*>* gByPort; // port name -> id
@@ -472,10 +488,32 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 		break;
 	}
 	case 12: CFDictionaryRemoveAllValues(s->values); break;
-	case 13:  // SetPurgeable: always non-volatile
-		LOG("purgeable %u pid %d new %llu size %u refs %d %ux%u\n", s->id, x86_xpc_connection_get_pid(peer),
-		    xpc_dictionary_get_uint64(msg, "NewState"), s->st.allocSize, s->refs, s->st.width, s->st.height);
-		xpc_dictionary_set_uint64(reply, "OldState", 0); break;
+	case 13: { // SetPurgeable: honor Empty (2) and optional Volatile (1) with memfd hole-punching
+		uint64_t ns = xpc_dictionary_get_uint64(msg, "NewState");
+		uint32_t old = s->purgeable;
+		static int purge_volatile = -1;
+		if (purge_volatile < 0) {
+			const char* e = getenv("X86SIM_IOSURFACE_PURGE_VOLATILE");
+			purge_volatile = (e && *e == '1') ? 1 : 0;
+		}
+		if (ns == 2 /* Empty */) {
+			iosurf_punch(s);
+			s->purgeable = 2;
+		} else if (ns == 1 /* Volatile */) {
+			if (purge_volatile && s->useCount == 0 && s->mapsize >= (256u << 10)) {
+				iosurf_punch(s);
+				s->purgeable = 2; // Caller observes Empty when reclaiming NonVolatile and redraws
+			} else {
+				s->purgeable = 1;
+			}
+		} else if (ns == 0 /* NonVolatile */) {
+			s->purgeable = 0;
+		}
+		LOG("purgeable %u pid %d old %u new %llu -> %u size %u refs %d %ux%u\n", s->id, x86_xpc_connection_get_pid(peer),
+		    old, ns, s->purgeable, s->st.allocSize, s->refs, s->st.width, s->st.height);
+		xpc_dictionary_set_uint64(reply, "OldState", old);
+		break;
+	}
 	case 14: {  // CreateMachPort
 		if (!s->port) {
 			mach_port_t p = MACH_PORT_NULL;
