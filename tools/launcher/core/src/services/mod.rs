@@ -2,6 +2,7 @@
 //! with threads and blocking sockets.
 pub mod dns;
 pub mod fmrelay;
+pub mod hostd;
 pub mod jetsam;
 pub mod mdns;
 pub mod mdnsnet;

@@ -69,8 +69,105 @@ fn image_for(cfg: &Config, placement: &Path) -> Result<String> {
     Ok(key::image_name(&uuid, key::build_id(placement)))
 }
 
+/// Split-AOT mode (Track M2.2): keeps `placement.txt` and the 1.3-2.2 GB system
+/// AOT image immutable across `app_install` / `app_uninstall` / pool resets so
+/// all N concurrent phones permanently share one `.aot.map` in the Linux page
+/// cache without 4.1 GB disk rewrites or global cache lock stalls.
+/// Enabled by default under `X86SIM_MOBILE_RUNNER=1` (override with `X86SIM_SPLIT_APP_AOT=0|1`).
+pub fn split_app_aot() -> bool {
+    match std::env::var("X86SIM_SPLIT_APP_AOT").ok().as_deref().map(str::trim) {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => std::env::var("X86SIM_MOBILE_RUNNER").as_deref() == Ok("1"),
+    }
+}
+
+/// Directory storing content-addressed per-app overlay records keyed by Mach-O SHA-256.
+pub fn app_overlay_dir(jc: &Path) -> PathBuf {
+    jc.join("aot-apps")
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let digest = h.finalize();
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn app_main_executable(app: &Path) -> Option<PathBuf> {
+    if app.is_file() {
+        return Some(app.to_path_buf());
+    }
+    let exe = plist::Value::from_file(app.join("Info.plist"))
+        .ok()?
+        .as_dictionary()?
+        .get("CFBundleExecutable")?
+        .as_string()?
+        .to_owned();
+    let p = app.join(exe);
+    p.is_file().then_some(p)
+}
+
+/// Content-addressed app overlay registration for split-AOT mode.
+/// Leaves `placement.txt` and the shared system `.aot`/`.map` untouched.
+pub fn record_app_overlay(jc: &Path, apps: &[PathBuf]) -> Result<String> {
+    let dir = app_overlay_dir(jc);
+    std::fs::create_dir_all(&dir)?;
+    let mut recorded = Vec::new();
+    let mut reused = 0usize;
+    for app in apps {
+        let Some(exe) = app_main_executable(app) else {
+            continue;
+        };
+        let Some(sha) = sha256_file_hex(&exe) else {
+            continue;
+        };
+        let short = &sha[..12];
+        let meta_path = dir.join(format!("{sha}.json"));
+        if meta_path.is_file() {
+            reused += 1;
+            recorded.push(format!("{short}(cached)"));
+            continue;
+        }
+        let meta = serde_json::json!({
+            "schema": 1,
+            "sha256": sha,
+            "executable": exe.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            "size": std::fs::metadata(&exe).map(|m| m.len()).unwrap_or(0),
+            "codegen": format!("{:#x}", key::codegen()),
+            "host_features": format!("{:#08x}", key::host_feature_hash()),
+        });
+        let tmp = dir.join(format!(".{sha}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_vec(&meta)?)?;
+        let _ = std::fs::rename(&tmp, &meta_path);
+        recorded.push(short.to_string());
+    }
+    if recorded.is_empty() {
+        Ok("split app overlay: system AOT image preserved".into())
+    } else {
+        Ok(format!(
+            "split app overlay [{}] ({} reused): system AOT image preserved (0 B system rewrite)",
+            recorded.join(", "),
+            reused
+        ))
+    }
+}
+
 /// Install: place `apps` (an installed .app dir each, or a single Mach-O) and build their chunks, committed together.
 pub fn app_install(p: &Paths, cfg: &Config, apps: &[PathBuf], workers: usize) -> Result<String> {
+    if split_app_aot() {
+        return record_app_overlay(&p.jc, apps);
+    }
     // the app's chunks only (its container UUID); library feedback stays with the boot-time / explicit update
     let only: Vec<String> = apps
         .iter()
@@ -90,6 +187,9 @@ pub fn app_install(p: &Paths, cfg: &Config, apps: &[PathBuf], workers: usize) ->
 /// `x86sim aot app prune`: drop the rows of apps that exist on no phone now, in a transaction of its own (`data`: an
 /// uninstalling phone's data dir). Uninstalls do not run it: the next install's transaction drops them too.
 pub fn app_prune(p: &Paths, cfg: &Config, data: Option<&Path>, workers: usize) -> Result<String> {
+    if split_app_aot() {
+        return Ok("split app overlay: system placement untouched".into());
+    }
     transact(p, cfg, Job::Prune(data), vec![], workers)
 }
 
@@ -863,6 +963,39 @@ mod tests {
         let f = d.join("c54ad6fa9ff23edb9c8a53a82682d342-archive.sdkcov.live");
         write_archive(&f, "c54ad6fa9ff23edb9c8a53a82682d342", &[1, 5, 9], None).unwrap();
         assert_eq!(crate::hot::read_descs(&f), Some(vec![1, 5, 9]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn split_app_overlay_deduplicates_across_uuids_without_touching_placement() {
+        let d = std::env::temp_dir().join(format!("x86sim-split-aot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let jc = d.join("jc");
+        std::fs::create_dir_all(&jc).unwrap();
+        let placement = jc.join("placement.txt");
+        let original = "2ac000000 10000 1234 5678 usr/lib/dyld_sim\n";
+        std::fs::write(&placement, original).unwrap();
+        let make_app = |uuid: &str| {
+            let app = d.join(format!("Containers/Bundle/Application/{uuid}/Demo.app"));
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::write(
+                app.join("Info.plist"),
+                "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>Demo</string></dict></plist>",
+            )
+            .unwrap();
+            std::fs::write(app.join("Demo"), b"FAKE-ARM64-MACHO-BINARY-PAYLOAD").unwrap();
+            app
+        };
+        let app1 = make_app("UUID-PHONE-1");
+        let app2 = make_app("UUID-PHONE-2");
+        let r1 = record_app_overlay(&jc, &[app1]).unwrap();
+        assert!(r1.contains("0 reused"), "{r1}");
+        let r2 = record_app_overlay(&jc, &[app2]).unwrap();
+        assert!(r2.contains("(cached)") && r2.contains("1 reused"), "{r2}");
+        // System placement.txt must be 100% untouched (0 bytes rewritten, same build_id).
+        assert_eq!(std::fs::read_to_string(&placement).unwrap(), original);
+        let entries: Vec<_> = std::fs::read_dir(app_overlay_dir(&jc)).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

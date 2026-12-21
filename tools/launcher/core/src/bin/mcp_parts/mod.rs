@@ -91,7 +91,7 @@ fn mobile_runner_exact_tap() -> bool {
 fn mcp_capabilities() -> Value {
     let mut caps = json!({"tools": {}});
     if mobile_runner_exact_tap() {
-        caps["experimental"] = json!({"mobileRunnerExactTap": true, "mobileRunnerWave2": true});
+        caps["experimental"] = json!({"mobileRunnerExactTap": true, "mobileRunnerWave2": true, "mobileRunnerM2": true});
     }
     caps
 }
@@ -239,6 +239,18 @@ fn tools() -> Value {
                     "type": "integer", "description": "Optional max pixel width for downscaled preview encoding."
                 });
             }
+            v.push(json!({
+                "name": "phone_status",
+                "description": "Fast O(1) status for a single named phone without scanning every device on the host (same phones[] schema as phones_list).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "phone": phone,
+                        "sample_cpu": {"type": "boolean", "description": "Sample CPU over 1 s (default false)."}
+                    },
+                    "required": ["phone"]
+                }
+            }));
             v.push(json!({
                 "name": "exact_tap_and_wait",
                 "description": "Tap an exact visible label/id on iOS and wait in-process for a target exact label/id to appear, returning the matched snapshot.",
@@ -619,6 +631,13 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
     if matches!(name, "phones_list" | "sim_status") {
         let sample_ms = if a["sample_cpu"].as_bool() == Some(false) { 0 } else { 1000 };
         return Ok(Answer::Json(x86sim_core::json::value(&instance::Phones::with_sample(sample_ms))?));
+    }
+    if name == "phone_status" {
+        let inst = phone_of(a, &cfg)?;
+        let sample_ms = if a["sample_cpu"].as_bool() == Some(true) { 1000 } else { 0 };
+        let target_dir = inst.dir.clone();
+        let phones = instance::summaries_where(sample_ms, &|i| i.dir == target_dir);
+        return Ok(Answer::Json(json!({"phones": phones})));
     }
     if name == "sim_devices" {
         return Ok(Answer::Json(json!({"devices": instance::list().into_iter().map(|i| json!({"name": i.name, "id": i.id, "label": format!("{} · {}", i.model, i.name), "path": i.dir, "os": i.ios, "installed": i.runtime_present, "unavailable": i.unavailable})).collect::<Vec<_>>(),

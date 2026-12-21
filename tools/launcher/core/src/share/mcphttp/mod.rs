@@ -46,8 +46,14 @@ fn idle_free() -> Duration {
     std::env::var("X86SIM_MCP_IDLE_FREE_S").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(IDLE_FREE)
 }
 
-/// Sessions at a time (each is a process)
-const MAX_SESSIONS: usize = 16;
+/// Sessions at a time (default 64, overridable via X86SIM_MCP_MAX_SESSIONS)
+fn max_sessions() -> usize {
+    std::env::var("X86SIM_MCP_MAX_SESSIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(64)
+}
 /// An SSE comment this often while a tool runs: a tunnel's proxy closes a quiet response (cloudflared after 100 s)
 const KEEPALIVE: Duration = Duration::from_secs(15);
 /// A finished answer stream is kept this long for a client that lost the connection (Last-Event-ID)
@@ -473,8 +479,9 @@ fn post(srv: &Arc<Server>, mut s: TcpStream, req: &Req, g: Grant, sid: Option<St
             if msgs.len() > 1 {
                 return reply(&mut s, 400, &[], Some(&rpc_error(Value::Null, -32600, "initialize goes alone")));
             }
-            if sessions.count() >= MAX_SESSIONS {
-                return reply(&mut s, 429, &[], Some(&json!({"error": format!("{MAX_SESSIONS} MCP sessions already: end one (DELETE /mcp) or wait")})));
+            let limit = max_sessions();
+            if sessions.count() >= limit {
+                return reply(&mut s, 429, &[], Some(&json!({"error": format!("{limit} MCP sessions already: end one (DELETE /mcp) or wait")})));
             }
             match spawn(srv, &g, base.clone()) {
                 Ok(x) => {

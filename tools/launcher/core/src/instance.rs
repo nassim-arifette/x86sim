@@ -658,18 +658,22 @@ fn summaries_for(insts: Vec<Instance>, sample_ms: u64, probe: bool, poll: Poll<'
     // one Monitor for the process: a fresh one forgot which phones had reached home, so a phone with a dark app open
     // (every watchOS app) was reported "starting" again by the MCP server's phones_list
     static MON: std::sync::Mutex<Option<Monitor>> = std::sync::Mutex::new(None);
-    let mut guard = MON.lock().unwrap_or_else(|e| e.into_inner());
-    let m = guard.get_or_insert_with(Monitor::default);
-    // the shared snapshot only for what shows (a page's poll); a pool's action or decision scans afresh
-    m.share = is_showing();
-    let mut st = m.poll_inner(&insts, poll);
+    let mut st = {
+        let mut guard = MON.lock().unwrap_or_else(|e| e.into_inner());
+        let m = guard.get_or_insert_with(Monitor::default);
+        // the shared snapshot only for what shows (a page's poll); a pool's action or decision scans afresh
+        m.share = is_showing();
+        m.poll_inner(&insts, poll)
+    };
     if sample_ms > 0 {
+        // Never hold the global MON mutex while sleeping: concurrent
+        // sample_cpu=false calls (phone_status / phones_list) stay O(1) non-blocking.
         std::thread::sleep(std::time::Duration::from_millis(sample_ms));
+        let mut guard = MON.lock().unwrap_or_else(|e| e.into_inner());
+        let m = guard.get_or_insert_with(Monitor::default);
+        m.share = is_showing();
         st = m.poll(&insts);
     }
-    // No shared monitor state is used by the probes. A slow phone in one
-    // pool must not keep another pool from starting its check.
-    drop(guard);
     // SpringBoard liveness of the phones at their home screen, in parallel (a stuck one costs one probe timeout)
     // and their input (health.rs), probed beside it
     type Probe = (crate::liveness::Liveness, crate::health::InputState);

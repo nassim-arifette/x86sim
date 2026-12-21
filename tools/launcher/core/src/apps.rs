@@ -187,6 +187,17 @@ fn install_app(dev: &Path, app: &Path) -> Result<String> {
     else {
         return Ok(answer);
     };
+    if crate::appcache::split_app_aot() {
+        // Track M2.2: keep system placement.txt & shared system .aot/.map immutable
+        // across all N concurrent phones; record content-addressed app overlay only.
+        return match crate::appcache::record_app_overlay(&jc, std::slice::from_ref(&inst)) {
+            Ok(msg) => Ok(format!("{answer}\nAOT: {msg}")),
+            Err(e) => {
+                eprintln!("x86sim install: split app overlay note: {e:#}");
+                Ok(answer)
+            }
+        };
+    }
     let r = if mode == AppAot::Sync { aot_update(dev, &jc, &["install".as_ref(), inst.as_os_str()]) } else { aot_queue(dev, &jc, &inst) };
     match r {
         Some(l) => Ok(format!("{answer}\n{l}")),

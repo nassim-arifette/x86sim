@@ -412,6 +412,7 @@ fn service_of(args: &[String], st: &Path, state: impl FnOnce() -> Option<String>
     // (in the state dir itself: a service a boot before #455 started)
     let socket = |arg: &str, name: &str| [st.to_path_buf(), crate::rundir::sockets(st)].iter().any(|d| same_path(Path::new(arg), &d.join(name)));
     match (tool.as_str(), rest) {
+        ("hostd", [s, ..]) => same_path(Path::new(s), st),
         ("jetsam", []) => state().is_some_and(|s| !s.is_empty() && same_path(Path::new(&s), st)),
         ("simaudio", [s]) => socket(s, "simaudio.sock"),
         ("mdnsresponder", [s]) => socket(s, "mDNSResponder"),
@@ -1219,16 +1220,43 @@ impl Boot {
         let os = |s: &Path| s.as_os_str().to_owned();
         let sk = crate::rundir::sockets(st);
         let play = if matches!(self.cfg.or("X86SIM_AUDIO", "0").as_str(), "0") { "0" } else { "1" };
-        service(&self.cfg, st, "simaudio", &[&*os(Path::new("simaudio")), &os(&sk.join("simaudio.sock"))], &[("X86SIM_AUDIO_PLAYBACK", play)]);
-        if self.cfg.var("X86SIM_JETSAM") != "0" {
-            service(&self.cfg, st, "jetsam", &["jetsam".as_ref()], &[]);
-        }
-        // the virtual camera's frames (x86sim camera; idle until a capture session runs), with the device feature "camera"
-        if crate::features::load(dev).enabled("camera") {
-            service(&self.cfg, st, "simcam", &["simcam".as_ref(), &os(&crate::camera::socket(st)), dev.as_os_str()], &[]);
-        }
-        if self.cfg.var("X86SIM_MDNS") != "0" {
-            service(&self.cfg, st, "mdnsresponder", &["mdnsresponder".as_ref(), &os(&sk.join("mDNSResponder"))], &[]);
+        let use_hostd = self.cfg.var("X86SIM_HOSTD") != "0"
+            && (self.cfg.var("X86SIM_HOSTD") == "1" || self.cfg.var("X86SIM_MOBILE_RUNNER") == "1");
+        if use_hostd {
+            // Consolidate simaudio + mdnsresponder + jetsam + simcam into ONE
+            // host process instead of spawning 4 separate 62 MB x86sim binaries.
+            let mut hargs: Vec<std::ffi::OsString> = vec![
+                "hostd".into(),
+                os(st),
+                os(dev),
+                "--audio".into(),
+                os(&sk.join("simaudio.sock")),
+            ];
+            if self.cfg.var("X86SIM_MDNS") != "0" {
+                hargs.push("--mdns".into());
+                hargs.push(os(&sk.join("mDNSResponder")));
+            }
+            if crate::features::load(dev).enabled("camera") {
+                hargs.push("--camera".into());
+                hargs.push(os(&crate::camera::socket(st)));
+            }
+            if self.cfg.var("X86SIM_JETSAM") != "0" {
+                hargs.push("--jetsam".into());
+            }
+            let refs: Vec<&std::ffi::OsStr> = hargs.iter().map(|s| s.as_os_str()).collect();
+            service(&self.cfg, st, "hostd", &refs, &[("X86SIM_AUDIO_PLAYBACK", play)]);
+        } else {
+            service(&self.cfg, st, "simaudio", &[&*os(Path::new("simaudio")), &os(&sk.join("simaudio.sock"))], &[("X86SIM_AUDIO_PLAYBACK", play)]);
+            if self.cfg.var("X86SIM_JETSAM") != "0" {
+                service(&self.cfg, st, "jetsam", &["jetsam".as_ref()], &[]);
+            }
+            // the virtual camera's frames (x86sim camera; idle until a capture session runs), with the device feature "camera"
+            if crate::features::load(dev).enabled("camera") {
+                service(&self.cfg, st, "simcam", &["simcam".as_ref(), &os(&crate::camera::socket(st)), dev.as_os_str()], &[]);
+            }
+            if self.cfg.var("X86SIM_MDNS") != "0" {
+                service(&self.cfg, st, "mdnsresponder", &["mdnsresponder".as_ref(), &os(&sk.join("mDNSResponder"))], &[]);
+            }
         }
         // generativeexperiencesd keeps the host model's availability in /var/mobile/Library/AppleIntelligencePlatform by
         // absolute path (on a Mac the host's, which it may not write): here it outlived the boot, and apps saw the model
@@ -1693,6 +1721,8 @@ mod tests {
         assert!(!service_of(&jetsam, &other, state));
         assert!(!service_of(&jetsam, &dir, || None));
         assert!(!service_of(&["bin", "ctl", "boot"].map(String::from), &dir, state));
+        assert!(service_of(&["bin".into(), "ctl".into(), "hostd".into(), dir.display().to_string(), "/dev/a64".into(), "--jetsam".into()], &dir, || None));
+        assert!(!service_of(&["bin".into(), "ctl".into(), "hostd".into(), other.display().to_string(), "/dev/a64".into()], &dir, || None));
         for (tool, sock) in [("mdnsresponder", "mDNSResponder"), ("simaudio", "simaudio.sock"), ("fmrelay", "fmrelay.sock"), ("simcam", "simcam.sock")] {
             let mut args = vec!["bin".into(), "ctl".into(), tool.into(), alias.join(sock).display().to_string()];
             match tool {

@@ -967,7 +967,16 @@ pub fn run(once: bool, verbose: bool, status: bool) -> anyhow::Result<()> {
         j.sweep(&mut w, false, true);
         return Ok(());
     }
+    let state_dir = env("X86SIM_STATE").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
     loop {
+        if state_dir.as_deref().is_some_and(crate::pause::paused) {
+            // Skip /proc sweeps completely while this phone's cgroup is frozen.
+            if once {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_secs_f64((POLL * 2.5).max(5.0)));
+            continue;
+        }
         j.sweep(&mut w, verbose, false);
         if once {
             return Ok(());

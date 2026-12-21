@@ -44,7 +44,12 @@ fn main() {
     // Worktrees sharing a target directory can reuse the same compiled build script.
     // Read the checkout Cargo is building now, not the one that compiled the script.
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let v = git_version(&manifest).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    println!("cargo:rerun-if-env-changed=X86SIM_GIT_VERSION");
+    let v = std::env::var("X86SIM_GIT_VERSION")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| git_version(&manifest))
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     println!("cargo:rustc-env=X86SIM_GIT_VERSION={v}");
     let dist = manifest.join("src/share/dist");
     println!("cargo:rerun-if-changed={}", dist.display());
